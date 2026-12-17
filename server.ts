@@ -4,10 +4,12 @@ import * as ftp from 'basic-ftp';
 import { Client } from 'basic-ftp';
 import { Readable, Writable } from 'stream';
 import multer from 'multer';
+import contactsScannerRouter from './routes/contactsScanner.js'
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
+app.use('/api/contacts-scanner', contactsScannerRouter);
 
 // Configure multer for memory storage to handle multipart/form-data uploads
 const upload = multer({ storage: multer.memoryStorage() });
