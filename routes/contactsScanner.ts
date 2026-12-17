@@ -4,7 +4,7 @@ const router = express.Router();
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const SERPER_API_KEY = process.env.SERPER_API_KEY || '';
-const GEMINI_MODEL = process.env.GEMINI_SCANNER_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_SCANNER_MODEL || 'gemini-3.5-flash-lite';
 
 type SourceEngine = 'gemini' | 'serp' | 'hybrid';
 
@@ -164,21 +164,26 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
   const serpQuery = `${baseQuery}${dirClause}${socialClause}`.trim();
   const numResults = Math.min(Math.max(Number(quantity) || 20, 10), 50);
 
+  const serpPayload: Record<string, any> = {
+    q: serpQuery || countryName || 'business directory',
+    num: numResults,
+  };
+  if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
+    serpPayload.gl = countryCode.trim().toLowerCase();
+  }
+
   const serpRes = await fetch('https://google.serper.dev/search', {
     method: 'POST',
     headers: {
       'X-API-KEY': SERPER_API_KEY,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      q: serpQuery,
-      gl: String(countryCode || 'fr').toLowerCase(),
-      num: numResults,
-    }),
+    body: JSON.stringify(serpPayload),
   });
 
   if (!serpRes.ok) {
-    throw new Error(`Serper API error (${serpRes.status}).`);
+    const errBody = await serpRes.text();
+    throw new Error(`Serper API error (${serpRes.status}): ${errBody.slice(0, 200)}`);
   }
 
   const serpData: any = await serpRes.json();
