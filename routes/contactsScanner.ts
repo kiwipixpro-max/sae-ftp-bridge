@@ -70,6 +70,7 @@ async function callGemini({
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
     generationConfig: {
       temperature: 0.1,
+      maxOutputTokens: 8192,
     },
   };
 
@@ -93,6 +94,161 @@ async function callGemini({
   return parts.map((p) => p.text || '').join('\n').trim();
 }
 
+async function fetchSerperPlaces({
+  query,
+  countryCode,
+  countryName,
+  location,
+  desiredCount,
+}: {
+  query: string;
+  countryCode?: string;
+  countryName?: string;
+  location?: string;
+  desiredCount: number;
+}): Promise<ReturnType<typeof normalizeContactItem>[]> {
+  if (!SERPER_API_KEY || !query.trim()) return [];
+
+  const maxPages = Math.min(Math.max(Math.ceil(desiredCount / 10), 1), 8);
+  const collected: ReturnType<typeof normalizeContactItem>[] = [];
+  const seenKeys = new Set<string>();
+
+  for (let page = 1; page <= maxPages; page++) {
+    const payload: Record<string, any> = {
+      q: query.trim(),
+      page,
+    };
+    if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
+      payload.gl = countryCode.trim().toLowerCase();
+    }
+    if (location && location.trim()) {
+      payload.location = location.trim();
+    }
+
+    const res = await fetch('https://google.serper.dev/places', {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': SERPER_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      if (page === 1) {
+        const errBody = await res.text();
+        console.warn(`[ContactsScanner] Serper /places warning (${res.status}): ${errBody.slice(0, 160)}`);
+      }
+      break;
+    }
+
+    const data: any = await res.json();
+    const places: any[] = Array.isArray(data?.places) ? data.places : [];
+    if (places.length === 0) break;
+
+    let addedOnPage = 0;
+    for (const p of places) {
+      const title = String(p.title || '').trim();
+      if (!title) continue;
+      const address = String(p.address || '').trim();
+      const dedupeKey = `${title.toLowerCase()}|${address.toLowerCase()}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const addressHasCountry =
+        countryName &&
+        address.toLowerCase().includes(countryName.trim().toLowerCase());
+
+      collected.push(
+        normalizeContactItem(
+          {
+            fullName: title,
+            company: title,
+            jobTitle: p.category || undefined,
+            phone: p.phoneNumber || undefined,
+            address: address || undefined,
+            country: addressHasCountry ? undefined : countryName || undefined,
+            website: p.website || undefined,
+            sourceUrl:
+              p.website || (p.cid ? `https://www.google.com/maps?cid=${p.cid}` : undefined),
+            sourceLabel: 'Google Maps Verified',
+          },
+          'serp',
+          false
+        )
+      );
+      addedOnPage++;
+      if (collected.length >= desiredCount) break;
+    }
+
+    if (collected.length >= desiredCount || addedOnPage === 0) break;
+  }
+
+  return collected;
+}
+
+async function fetchSerperOrganicPages({
+  query,
+  countryCode,
+  maxPages,
+}: {
+  query: string;
+  countryCode?: string;
+  maxPages: number;
+}): Promise<Array<{ idx: number; title: string; link: string; snippet: string }>> {
+  if (!SERPER_API_KEY || !query.trim()) return [];
+
+  const safePages = Math.min(Math.max(maxPages, 1), 3);
+  const items: Array<{ idx: number; title: string; link: string; snippet: string }> = [];
+  const seenLinks = new Set<string>();
+
+  for (let page = 1; page <= safePages; page++) {
+    const payload: Record<string, any> = {
+      q: query.trim(),
+      num: 10,
+      page,
+    };
+    if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
+      payload.gl = countryCode.trim().toLowerCase();
+    }
+
+    const res = await fetch('https://google.serper.dev/search', {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': SERPER_API_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      if (page === 1) {
+        const errBody = await res.text();
+        throw new Error(`Serper API error (${res.status}): ${errBody.slice(0, 200)}`);
+      }
+      break;
+    }
+
+    const data: any = await res.json();
+    const organic: any[] = Array.isArray(data?.organic) ? data.organic : [];
+    if (organic.length === 0) break;
+
+    for (const entry of organic) {
+      const link = String(entry.link || '').trim();
+      if (!link || seenLinks.has(link)) continue;
+      seenLinks.add(link);
+      items.push({
+        idx: items.length + 1,
+        title: String(entry.title || ''),
+        link,
+        snippet: String(entry.snippet || ''),
+      });
+    }
+  }
+
+  return items;
+}
+
 // --- BRAIN A: Gemini Search Grounding ---
 async function runBrainAGeminiGrounding(reqBody: Record<string, any>) {
   const {
@@ -103,10 +259,11 @@ async function runBrainAGeminiGrounding(reqBody: Record<string, any>) {
     targetFields = [],
   } = reqBody;
   const query = directives.normalizedQuery || reqBody.query || '';
+  const targetCount = Math.min(Math.max(Number(quantity) || 15, 1), 50);
 
   const prompt = `
 You are a precision business & public contact researcher.
-Use Google Search to find up to ${Math.min(Number(quantity) || 15, 25)} real, publicly listed contacts matching:
+Use Google Search to find up to ${targetCount} real, publicly listed contacts matching:
 - Query: "${query}"
 - Country: "${countryName}"
 - City/Zip: "${cityOrZip}"
@@ -116,9 +273,10 @@ Use Google Search to find up to ${Math.min(Number(quantity) || 15, 25)} real, pu
 
 STRICT RULES:
 1. Return ONLY a valid JSON array (no markdown commentary).
-2. NEVER invent or guess emails, phone numbers, or URLs. Leave unknown fields omitted or empty.
-3. Every item must include a real "sourceUrl" from search results.
-4. JSON item schema:
+2. Aim to return close to ${targetCount} distinct real contacts when publicly available.
+3. NEVER invent or guess emails, phone numbers, or URLs. Leave unknown fields omitted or empty.
+4. Every item must include a real "sourceUrl" from search results.
+5. JSON item schema:
    {
      "fullName": "string",
      "jobTitle": "string",
@@ -144,72 +302,145 @@ STRICT RULES:
     .map((item) => normalizeContactItem(item, 'gemini', true));
 }
 
-// --- BRAIN B: Serper.dev SERP + Gemini Extraction ---
+// --- BRAIN B: Serper.dev (Google Maps /places + Paginated SERP) + Batched Gemini Extraction ---
 async function runBrainBSerpLlm(reqBody: Record<string, any>) {
   if (!SERPER_API_KEY) {
     throw new Error('Missing SERPER_API_KEY on backend server.');
   }
 
-  const { directives = {}, quantity = 20, countryCode = 'FR', countryName = '' } = reqBody;
-  const baseQuery = directives.normalizedQuery || reqBody.query || '';
-  const dirClause =
-    directives.targetDirectories?.length > 0
-      ? ` (${directives.targetDirectories.map((d: string) => `site:${d}`).join(' OR ')})`
-      : '';
-  const socialClause =
-    directives.socialOperators?.length > 0
-      ? ` (${directives.socialOperators.join(' OR ')})`
-      : '';
+  const {
+    directives = {},
+    quantity = 20,
+    countryCode = 'FR',
+    countryName = '',
+    cityOrZip = '',
+    directories = [],
+    firstName = '',
+    emailOrDomain = '',
+    phoneOrArea = '',
+  } = reqBody;
 
-  const serpQuery = `${baseQuery}${dirClause}${socialClause}`.trim();
-  const numResults = Math.min(Math.max(Number(quantity) || 20, 10), 50);
+  const desiredCount = Math.min(Math.max(Number(quantity) || 20, 1), 200);
+  const baseQuery = String(directives.normalizedQuery || reqBody.query || countryName || 'business').trim();
+  const socialOps: string[] = Array.isArray(directives.socialOperators)
+    ? directives.socialOperators
+    : [];
+  const targetDirs: string[] = Array.isArray(directives.targetDirectories)
+    ? directives.targetDirectories
+    : [];
 
-  const serpPayload: Record<string, any> = {
-    q: serpQuery || countryName || 'business directory',
-    num: numResults,
+  const hasSocial = socialOps.length > 0;
+  const wantsGoogleSearch =
+    !Array.isArray(directories) ||
+    directories.length === 0 ||
+    directories.includes('google_search');
+  const isTargetedPerson = Boolean(
+    String(firstName || '').trim() ||
+      String(emailOrDomain || '').trim() ||
+      String(phoneOrArea || '').trim()
+  );
+
+  const collected: ReturnType<typeof normalizeContactItem>[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (item: ReturnType<typeof normalizeContactItem>) => {
+    const key = (
+      item.email ||
+      item.website ||
+      item.socialUrl ||
+      `${item.fullName}|${item.city || item.address || ''}`
+    )
+      .trim()
+      .toLowerCase();
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    collected.push(item);
   };
-  if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
-    serpPayload.gl = countryCode.trim().toLowerCase();
+
+  // 1. Google Maps / Places (structured local directory records with clean >10 pagination)
+  if (wantsGoogleSearch && !hasSocial && !isTargetedPerson) {
+    const locationStr = [String(cityOrZip || '').trim(), String(countryName || '').trim()]
+      .filter(Boolean)
+      .join(', ');
+    const placesResults = await fetchSerperPlaces({
+      query: baseQuery,
+      countryCode,
+      countryName,
+      location: locationStr || undefined,
+      desiredCount,
+    });
+    placesResults.forEach(pushUnique);
   }
 
-  const serpRes = await fetch('https://google.serper.dev/search', {
-    method: 'POST',
-    headers: {
-      'X-API-KEY': SERPER_API_KEY,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(serpPayload),
-  });
+  // 2. Paginated Organic Web / Social / Directory Search when more contacts are needed
+  if (collected.length < desiredCount) {
+    const remaining = Math.max(desiredCount - collected.length, 10);
+    const pagesNeeded = Math.min(Math.max(Math.ceil(remaining / 7), 1), 3);
 
-  if (!serpRes.ok) {
-    const errBody = await serpRes.text();
-    throw new Error(`Serper API error (${serpRes.status}): ${errBody.slice(0, 200)}`);
-  }
+    const organicQueries: Array<{ q: string; pages: number }> = [];
 
-  const serpData: any = await serpRes.json();
-  const organic: any[] = Array.isArray(serpData?.organic) ? serpData.organic : [];
-  if (organic.length === 0) return [];
+    if (hasSocial) {
+      // Never intersect site:directory AND site:social in one query (causes 0 hits)
+      const socialClause = `(${socialOps.join(' OR ')})`;
+      organicQueries.push({ q: `${baseQuery} ${socialClause}`.trim(), pages: pagesNeeded });
+    } else if (wantsGoogleSearch) {
+      // Run open web search first so directories don't choke results
+      organicQueries.push({ q: baseQuery, pages: pagesNeeded });
+      if (targetDirs.length > 0 && remaining > 5) {
+        const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
+        organicQueries.push({ q: `${baseQuery} ${dirClause}`.trim(), pages: 1 });
+      }
+    } else if (targetDirs.length > 0) {
+      const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
+      organicQueries.push({ q: `${baseQuery} ${dirClause}`.trim(), pages: pagesNeeded });
+    } else {
+      organicQueries.push({ q: baseQuery, pages: pagesNeeded });
+    }
 
-  const compactSnippets = organic.map((item, idx) => ({
-    idx: idx + 1,
-    title: item.title || '',
-    link: item.link || '',
-    snippet: item.snippet || '',
-  }));
+    const allSnippets: Array<{ idx: number; title: string; link: string; snippet: string }> = [];
+    const seenLinks = new Set<string>();
 
-  const extractPrompt = `
-Extract structured contact records STRICTLY from the following SERP search snippets for "${baseQuery}" (${countryName}).
-NEVER invent emails, phone numbers, or addresses that are not present in the snippets.
-Return ONLY a valid JSON array matching:
+    for (const qPlan of organicQueries) {
+      const pageItems = await fetchSerperOrganicPages({
+        query: qPlan.q,
+        countryCode,
+        maxPages: qPlan.pages,
+      });
+      for (const item of pageItems) {
+        if (!seenLinks.has(item.link)) {
+          seenLinks.add(item.link);
+          allSnippets.push({ ...item, idx: allSnippets.length + 1 });
+        }
+      }
+    }
+
+    // Batched Gemini extraction (15 snippets per batch) to prevent truncation
+    const batchSize = 15;
+    for (let i = 0; i < allSnippets.length && collected.length < desiredCount; i += batchSize) {
+      const batch = allSnippets.slice(i, i + batchSize);
+      const extractPrompt = `
+Extract EVERY distinct real person, company, or organization contact record STRICTLY from the following SERP search snippets for "${baseQuery}" (${countryName}).
+RULES:
+1. Extract as many distinct valid contacts as appear in the snippets (skip generic "Top 10" list titles unless a specific business/person is named).
+2. NEVER invent emails, phone numbers, or addresses not present in the snippets.
+3. Return ONLY a valid JSON array matching:
 [{ "fullName": "", "jobTitle": "", "company": "", "email": "", "phone": "", "address": "", "city": "", "country": "${countryName}", "website": "", "socialUrl": "", "socialPlatform": "", "sourceUrl": "", "sourceLabel": "SERP Verified" }]
 
 SNIPPETS:
-${JSON.stringify(compactSnippets)}
+${JSON.stringify(batch)}
 `.trim();
 
-  const rawText = await callGemini({ prompt: extractPrompt, useGoogleSearch: false });
-  const parsed = extractJsonArray(rawText);
-  return parsed.map((item) => normalizeContactItem(item, 'serp', false));
+      const rawText = await callGemini({ prompt: extractPrompt, useGoogleSearch: false });
+      const parsed = extractJsonArray(rawText);
+      for (const item of parsed) {
+        if (!item) continue;
+        pushUnique(normalizeContactItem(item, 'serp', false));
+        if (collected.length >= desiredCount) break;
+      }
+    }
+  }
+
+  return collected.slice(0, desiredCount);
 }
 
 // --- HYBRID: Stage 1 (SERP Discovery) -> Stage 2 (Gemini Gap-Filling on Blanks) ---
