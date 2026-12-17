@@ -102,9 +102,9 @@ async function fetchSerperPlaces({
   desiredCount,
 }: {
   query: string;
-  countryCode?: string;
-  countryName?: string;
-  location?: string;
+  countryCode?: string | undefined;
+  countryName?: string | undefined;
+  location?: string | undefined;
   desiredCount: number;
 }): Promise<ReturnType<typeof normalizeContactItem>[]> {
   if (!SERPER_API_KEY || !query.trim()) return [];
