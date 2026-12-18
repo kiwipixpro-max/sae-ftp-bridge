@@ -139,6 +139,7 @@ async function fetchSerperPlaces({
     const payload: Record<string, any> = {
       q: query.trim(),
       page,
+      num: 10,
     };
     if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
       payload.gl = countryCode.trim().toLowerCase();
@@ -278,10 +279,12 @@ async function scrapeWebsiteContactInfo(
 async function fetchSerperOrganicPages({
   query,
   countryCode,
+  contentLanguage,
   maxPages,
 }: {
   query: string;
   countryCode?: string;
+  contentLanguage?: string;
   maxPages: number;
 }): Promise<Array<{ idx: number; title: string; link: string; snippet: string }>> {
   if (!SERPER_API_KEY || !query.trim()) return [];
@@ -298,6 +301,17 @@ async function fetchSerperOrganicPages({
     };
     if (typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())) {
       payload.gl = countryCode.trim().toLowerCase();
+    }
+    const hlCode =
+      typeof contentLanguage === 'string' &&
+      /^[a-z]{2}$/i.test(contentLanguage.trim()) &&
+      contentLanguage.trim().toLowerCase() !== 'any'
+        ? contentLanguage.trim().toLowerCase()
+        : typeof countryCode === 'string' && /^[a-z]{2}$/i.test(countryCode.trim())
+        ? countryCode.trim().toLowerCase()
+        : undefined;
+    if (hlCode) {
+      payload.hl = hlCode;
     }
 
     const res = await fetch('https://google.serper.dev/search', {
@@ -485,6 +499,11 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
       organicQueries.push({ q: baseQuery, pages: pagesNeeded });
     }
 
+    const contentLanguage =
+      typeof reqBody.languageCode === 'string'
+        ? reqBody.languageCode
+        : reqBody.directives?.contentLanguage;
+
     const allSnippets: Array<{ idx: number; title: string; link: string; snippet: string }> = [];
     const seenLinks = new Set<string>();
 
@@ -492,6 +511,7 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
       const pageItems = await fetchSerperOrganicPages({
         query: qPlan.q,
         countryCode,
+        contentLanguage,
         maxPages: qPlan.pages,
       });
       for (const item of pageItems) {
