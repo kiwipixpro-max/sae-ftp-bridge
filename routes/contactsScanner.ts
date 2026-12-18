@@ -64,7 +64,10 @@ async function callGemini({
     throw new Error('Missing GEMINI_API_KEY on backend server.');
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+  const fallbackModel =
+    process.env.GEMINI_SCANNER_FALLBACK_MODEL || 'gemini-2.5-flash';
+  const modelsToTry =
+    GEMINI_MODEL === fallbackModel ? [GEMINI_MODEL] : [GEMINI_MODEL, fallbackModel];
 
   const body: Record<string, any> = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -78,20 +81,39 @@ async function callGemini({
     body.tools = [{ google_search: {} }];
   }
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  let lastErr: Error | null = null;
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`);
+  for (const modelName of modelsToTry) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+      if (res.ok) {
+        const data: any = await res.json();
+        const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+        return parts.map((p) => p.text || '').join('\n').trim();
+      }
+
+      const errText = await res.text();
+      lastErr = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`);
+
+      const isTransient = res.status === 429 || res.status === 503 || res.status >= 500;
+      if (!isTransient) {
+        throw lastErr;
+      }
+
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+    }
   }
 
-  const data: any = await res.json();
-  const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
-  return parts.map((p) => p.text || '').join('\n').trim();
+  throw lastErr || new Error('Gemini API error: all retry attempts failed.');
 }
 
 async function fetchSerperPlaces({
@@ -496,12 +518,59 @@ SNIPPETS:
 ${JSON.stringify(batch)}
 `.trim();
 
-      const rawText = await callGemini({ prompt: extractPrompt, useGoogleSearch: false });
-      const parsed = extractJsonArray(rawText);
-      for (const item of parsed) {
-        if (!item) continue;
-        pushUnique(normalizeContactItem(item, 'serp', false));
-        if (collected.length >= desiredCount) break;
+      try {
+        const rawText = await callGemini({ prompt: extractPrompt, useGoogleSearch: false });
+        const parsed = extractJsonArray(rawText);
+        for (const item of parsed) {
+          if (!item) continue;
+          pushUnique(normalizeContactItem(item, 'serp', false));
+          if (collected.length >= desiredCount) break;
+        }
+      } catch (extractErr) {
+        console.warn('[ContactsScanner] SERP batch extraction fallback:', extractErr);
+        // Fallback: if Gemini is overloaded on a social/SERP batch, build direct cards from snippets
+        for (const snip of batch) {
+          const link = String(snip.link || '').trim();
+          if (!link) continue;
+          const lower = link.toLowerCase();
+          const platform = lower.includes('facebook.com')
+            ? 'facebook'
+            : lower.includes('instagram.com')
+            ? 'instagram'
+            : lower.includes('linkedin.com')
+            ? 'linkedin'
+            : lower.includes('x.com') || lower.includes('twitter.com')
+            ? 'twitter'
+            : lower.includes('youtube.com')
+            ? 'youtube'
+            : lower.includes('tiktok.com')
+            ? 'tiktok'
+            : lower.includes('threads.net')
+            ? 'threads'
+            : lower.includes('bsky.app')
+            ? 'bluesky'
+            : lower.includes('wa.me')
+            ? 'whatsapp'
+            : undefined;
+
+          const cleanTitle = String(snip.title || '').replace(/\s*[|\-–—]\s*Facebook.*$/i, '').trim() || link;
+          pushUnique(
+            normalizeContactItem(
+              {
+                fullName: cleanTitle,
+                company: cleanTitle,
+                socialUrl: platform ? link : undefined,
+                socialPlatform: platform,
+                website: platform ? undefined : link,
+                sourceUrl: link,
+                sourceLabel: 'SERP Index Fallback',
+              },
+              'serp',
+              false
+            )
+          );
+          if (collected.length >= desiredCount) break;
+        }
       }
     }
   }
