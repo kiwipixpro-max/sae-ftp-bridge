@@ -113,7 +113,7 @@ async function fetchSerperPlaces({
   const collected: ReturnType<typeof normalizeContactItem>[] = [];
   const seenKeys = new Set<string>();
 
-  for (let page = 1; page <= maxPages; page++) {
+  const callEndpoint = async (endpointUrl: string, page: number) => {
     const payload: Record<string, any> = {
       q: query.trim(),
       page,
@@ -125,7 +125,7 @@ async function fetchSerperPlaces({
       payload.location = location.trim();
     }
 
-    const res = await fetch('https://google.serper.dev/places', {
+    const res = await fetch(endpointUrl, {
       method: 'POST',
       headers: {
         'X-API-KEY': SERPER_API_KEY,
@@ -135,22 +135,31 @@ async function fetchSerperPlaces({
     });
 
     if (!res.ok) {
-      if (page === 1) {
-        const errBody = await res.text();
-        console.warn(`[ContactsScanner] Serper /places warning (${res.status}): ${errBody.slice(0, 160)}`);
-      }
-      break;
+      return null;
+    }
+    const data: any = await res.json();
+    return Array.isArray(data?.places) ? data.places : [];
+  };
+
+  let activeEndpoint = 'https://google.serper.dev/maps';
+
+  for (let page = 1; page <= maxPages; page++) {
+    let places = await callEndpoint(activeEndpoint, page);
+
+    // Fallback to /places if /maps returns nothing on page 1
+    if ((!places || places.length === 0) && page === 1 && activeEndpoint.endsWith('/maps')) {
+      activeEndpoint = 'https://google.serper.dev/places';
+      places = await callEndpoint(activeEndpoint, page);
     }
 
-    const data: any = await res.json();
-    const places: any[] = Array.isArray(data?.places) ? data.places : [];
-    if (places.length === 0) break;
+    if (!places || places.length === 0) break;
 
     let addedOnPage = 0;
     for (const p of places) {
       const title = String(p.title || '').trim();
       if (!title) continue;
       const address = String(p.address || '').trim();
+      const phone = String(p.phoneNumber || p.phone || '').trim();
       const dedupeKey = `${title.toLowerCase()}|${address.toLowerCase()}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
@@ -164,8 +173,8 @@ async function fetchSerperPlaces({
           {
             fullName: title,
             company: title,
-            jobTitle: p.category || undefined,
-            phone: p.phoneNumber || undefined,
+            jobTitle: p.category || p.type || undefined,
+            phone: phone || undefined,
             address: address || undefined,
             country: addressHasCountry ? undefined : countryName || undefined,
             website: p.website || undefined,
@@ -185,6 +194,63 @@ async function fetchSerperPlaces({
   }
 
   return collected;
+}
+
+const JUNK_EMAIL_PATTERN =
+  /(?:noreply|no-reply|donotreply|sentry|wixpress|example\.com|test@|webmaster@|privacy@|gdpr@|@2x|\.(?:png|jpg|jpeg|gif|svg|webp|css|js)$)/i;
+
+async function scrapeWebsiteContactInfo(
+  websiteUrl: string
+): Promise<{ email?: string | undefined; phone?: string | undefined }> {
+  if (!websiteUrl || !/^https?:\/\//i.test(websiteUrl.trim())) return {};
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+
+  try {
+    const res = await fetch(websiteUrl.trim(), {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    if (!res.ok) return {};
+
+    const html = (await res.text()).slice(0, 150000);
+
+    // 1. Prefer explicit mailto: links, then fall back to visible email addresses
+    let email: string | undefined;
+    const mailtoMatches = Array.from(
+      html.matchAll(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi)
+    ).map((m) => (m[1] || '').trim().toLowerCase());
+
+    email = mailtoMatches.find((e) => e && !JUNK_EMAIL_PATTERN.test(e));
+
+    if (!email) {
+      const rawEmails =
+        html.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+      email = rawEmails
+        .map((e) => e.trim().toLowerCase())
+        .find((e) => e && !JUNK_EMAIL_PATTERN.test(e));
+    }
+
+    // 2. Prefer explicit tel: links
+    let phone: string | undefined;
+    const telMatches = Array.from(html.matchAll(/href=["']tel:([^"']+)["']/gi)).map((m) =>
+      (m[1] || '').replace(/[^\d+\s().-]/g, '').trim()
+    );
+    phone = telMatches.find((p) => (p.match(/\d/g) || []).length >= 8);
+
+    return { email, phone };
+  } catch {
+    return {};
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function fetchSerperOrganicPages({
@@ -443,40 +509,106 @@ ${JSON.stringify(batch)}
   return collected.slice(0, desiredCount);
 }
 
-// --- HYBRID: Stage 1 (SERP Discovery) -> Stage 2 (Gemini Gap-Filling on Blanks) ---
+// --- HYBRID: Stage 1 (Maps/SERP Discovery) -> Stage 2 (Website Scrape) -> Stage 3 (In-Place Gemini Gap-Fill) ---
 async function runHybridSequential(reqBody: Record<string, any>) {
-  const discovered = await runBrainBSerpLlm(reqBody);
-  const missingContactInfo = discovered.filter((c) => !c.email && !c.phone).slice(0, 10);
+  const discovered = (await runBrainBSerpLlm(reqBody)).map((c) => ({
+    ...c,
+    sourceEngine: 'hybrid' as const,
+  }));
 
-  if (missingContactInfo.length === 0) {
-    return discovered.map((c) => ({ ...c, sourceEngine: 'hybrid' as const }));
+  if (discovered.length === 0) return discovered;
+
+  const targetFields: string[] = Array.isArray(reqBody.targetFields)
+    ? reqBody.targetFields
+    : ['email', 'phone'];
+  const wantsEmail = targetFields.includes('email');
+  const wantsPhone = targetFields.includes('phone');
+
+  // Stage 2: Parallel scrape of each contact's own official website (capped at 15 for speed)
+  const scrapeTargets = discovered.filter(
+    (c) =>
+      c.website &&
+      ((wantsEmail && !c.email) || (wantsPhone && !c.phone))
+  ).slice(0, 15);
+
+  await Promise.allSettled(
+    scrapeTargets.map(async (contact) => {
+      const scraped = await scrapeWebsiteContactInfo(contact.website || '');
+      if (scraped.email && !contact.email) {
+        contact.email = scraped.email;
+        contact.grounded = true;
+      }
+      if (scraped.phone && !contact.phone) {
+        contact.phone = scraped.phone;
+        contact.grounded = true;
+      }
+    })
+  );
+
+  // Stage 3: Gemini Search Grounding gap-fill strictly on contacts still missing email/phone/address
+  const stillMissing = discovered
+    .filter(
+      (c) =>
+        (wantsEmail && !c.email) ||
+        (wantsPhone && !c.phone) ||
+        !c.address
+    )
+    .slice(0, 12);
+
+  if (stillMissing.length === 0) {
+    return discovered;
   }
 
   const enrichPrompt = `
-Using Google Search, find publicly listed email addresses or phone numbers ONLY for these specific entities.
-NEVER guess or fabricate contact details. Return ONLY a JSON array of objects with: { "fullName", "company", "email", "phone", "website", "sourceUrl" }.
+Using Google Search, find publicly listed contact details (email address, phone number, and street address) for these exact entities.
+NEVER guess or fabricate emails or phone numbers. Leave unknown fields empty "".
+Return ONLY a valid JSON array with one object per entity using this exact schema:
+[{ "fullName": "", "email": "", "phone": "", "address": "", "city": "", "website": "", "sourceUrl": "" }]
 
 ENTITIES:
 ${JSON.stringify(
-  missingContactInfo.map((c) => ({
+  stillMissing.map((c) => ({
     fullName: c.fullName,
-    company: c.company,
-    website: c.website || c.sourceUrl,
-    city: c.city,
-    country: c.country,
+    company: c.company || '',
+    website: c.website || c.sourceUrl || '',
+    country: c.country || reqBody.countryName || '',
   }))
 )}
 `.trim();
 
   try {
     const rawEnrich = await callGemini({ prompt: enrichPrompt, useGoogleSearch: true });
-    const enrichedList = extractJsonArray(rawEnrich).map((item) =>
-      normalizeContactItem(item, 'hybrid', true)
-    );
-    return [...discovered.map((c) => ({ ...c, sourceEngine: 'hybrid' as const })), ...enrichedList];
-  } catch {
-    return discovered.map((c) => ({ ...c, sourceEngine: 'hybrid' as const }));
+    const enrichedList = extractJsonArray(rawEnrich);
+
+    // Merge enriched fields strictly IN-PLACE so no duplicate cards are created
+    for (const found of enrichedList) {
+      if (!found) continue;
+      const foundName = String(found.fullName || '').trim().toLowerCase();
+      const foundWebsite = String(found.website || '').trim().toLowerCase();
+
+      const match = discovered.find((c) => {
+        const cName = (c.fullName || '').trim().toLowerCase();
+        const cSite = (c.website || '').trim().toLowerCase();
+        return (
+          (foundName && cName && (cName === foundName || cName.includes(foundName) || foundName.includes(cName))) ||
+          (foundWebsite && cSite && cSite === foundWebsite)
+        );
+      });
+
+      if (!match) continue;
+      if (found.email && !match.email) match.email = String(found.email).trim().toLowerCase();
+      if (found.phone && !match.phone) match.phone = String(found.phone).trim();
+      if (found.address && !match.address) match.address = String(found.address).trim();
+      if (found.city && !match.city) match.city = String(found.city).trim();
+      if (found.website && !match.website) match.website = String(found.website).trim();
+      if (found.sourceUrl && !match.sourceUrl) match.sourceUrl = String(found.sourceUrl).trim();
+      match.grounded = true;
+    }
+  } catch (err) {
+    console.warn('[ContactsScanner] Hybrid enrichment warning:', err);
   }
+
+  return discovered;
 }
 
 router.post('/search', async (req: Request, res: Response) => {
