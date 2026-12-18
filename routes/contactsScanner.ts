@@ -83,28 +83,46 @@ async function callGemini({
 
   let lastErr: Error | null = null;
 
+  const timeoutMs = useGoogleSearch ? 16000 : 10000;
+
   for (const modelName of modelsToTry) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
-      if (res.ok) {
-        const data: any = await res.json();
-        const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
-        return parts.map((p) => p.text || '').join('\n').trim();
-      }
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify(body),
+        });
 
-      const errText = await res.text();
-      lastErr = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`);
+        if (res.ok) {
+          const data: any = await res.json();
+          const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+          return parts.map((p) => p.text || '').join('\n').trim();
+        }
 
-      const isTransient = res.status === 429 || res.status === 503 || res.status >= 500;
-      if (!isTransient) {
-        throw lastErr;
+        const errText = await res.text();
+        lastErr = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`);
+
+        const isTransient = res.status === 429 || res.status === 503 || res.status >= 500;
+        if (!isTransient) {
+          throw lastErr;
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          lastErr = new Error(`Gemini request timed out after ${timeoutMs}ms (${modelName})`);
+        } else if (err === lastErr) {
+          throw err;
+        } else {
+          lastErr = err instanceof Error ? err : new Error(String(err));
+        }
+      } finally {
+        clearTimeout(timeout);
       }
 
       if (attempt === 0) {
