@@ -465,15 +465,25 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
     : [];
 
   const hasSocial = socialOps.length > 0;
+  const targetFields: string[] = Array.isArray(reqBody.targetFields)
+    ? reqBody.targetFields
+    : [];
+  const wantsExactContact =
+    targetFields.includes('email') ||
+    targetFields.includes('phone') ||
+    targetFields.includes('website');
+  const explicitGoogleSearch =
+    Array.isArray(directories) && directories.includes('google_search');
   const wantsGoogleSearch =
     !Array.isArray(directories) ||
     directories.length === 0 ||
-    directories.includes('google_search');
+    explicitGoogleSearch;
   const isTargetedPerson = Boolean(
     String(firstName || '').trim() ||
       String(emailOrDomain || '').trim() ||
       String(phoneOrArea || '').trim()
   );
+  const cleanBaseQuery = baseQuery.replace(/[,;]+/g, ' ').replace(/\s+/g, ' ').trim();
 
   const collected: ReturnType<typeof normalizeContactItem>[] = [];
   const seenKeys = new Set<string>();
@@ -492,17 +502,18 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
     collected.push(item);
   };
 
-  // 1. Google Maps / Places (structured local directory records with clean >10 pagination)
-  if (wantsGoogleSearch && !hasSocial && !isTargetedPerson) {
+  // 1. Google Maps / Places (also runs when explicitly checked alongside social filters)
+  if ((explicitGoogleSearch || (!hasSocial && wantsGoogleSearch)) && !isTargetedPerson) {
     const locationStr = [String(cityOrZip || '').trim(), String(countryName || '').trim()]
       .filter(Boolean)
       .join(', ');
+    const mapsQuota = hasSocial ? Math.max(4, Math.ceil(desiredCount * 0.5)) : desiredCount;
     const placesResults = await fetchSerperPlaces({
-      query: baseQuery,
+      query: cleanBaseQuery,
       countryCode,
       countryName,
       location: locationStr || undefined,
-      desiredCount,
+      desiredCount: mapsQuota,
     });
     placesResults.forEach(pushUnique);
   }
@@ -514,7 +525,7 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
 
     const organicQueries: Array<{ q: string; pages: number }> = [];
 
-   if (hasSocial) {
+    if (hasSocial) {
       // Never intersect site:directory AND site:social in one query (causes 0 hits)
       // Chunk social operators (max 3 per query) to stay within Google operator limits
       const chunkSize = 3;
@@ -533,22 +544,31 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
         const socialClause =
           chunk.length === 1 ? chunk[0] : `(${chunk.join(' OR ')})`;
         organicQueries.push({
-          q: `${baseQuery} ${socialClause}`.trim(),
+          q: `${cleanBaseQuery} ${socialClause}`.trim(),
           pages: pagesPerChunk,
         });
       }
+
+      // When user also requested contact fields or directories, run parallel open-web/directory queries
+      if (explicitGoogleSearch || wantsExactContact) {
+        organicQueries.push({ q: cleanBaseQuery, pages: 1 });
+      }
+      if (targetDirs.length > 0) {
+        const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
+        organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
+      }
     } else if (wantsGoogleSearch) {
       // Run open web search first so directories don't choke results
-      organicQueries.push({ q: baseQuery, pages: pagesNeeded });
+      organicQueries.push({ q: cleanBaseQuery, pages: pagesNeeded });
       if (targetDirs.length > 0 && remaining > 5) {
         const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
-        organicQueries.push({ q: `${baseQuery} ${dirClause}`.trim(), pages: 1 });
+        organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
       }
     } else if (targetDirs.length > 0) {
       const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
-      organicQueries.push({ q: `${baseQuery} ${dirClause}`.trim(), pages: pagesNeeded });
+      organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: pagesNeeded });
     } else {
-      organicQueries.push({ q: baseQuery, pages: pagesNeeded });
+      organicQueries.push({ q: cleanBaseQuery, pages: pagesNeeded });
     }
 
     const contentLanguage =
@@ -684,8 +704,16 @@ async function runHybridSequential(reqBody: Record<string, any>) {
   const targetFields: string[] = Array.isArray(reqBody.targetFields)
     ? reqBody.targetFields
     : ['email', 'phone'];
+  const socialNetworks: string[] = Array.isArray(reqBody.socialNetworks)
+    ? reqBody.socialNetworks
+    : [];
+  const socialOps: string[] = Array.isArray(reqBody.directives?.socialOperators)
+    ? reqBody.directives.socialOperators
+    : [];
   const wantsEmail = targetFields.includes('email');
   const wantsPhone = targetFields.includes('phone');
+  const wantsWebsite = targetFields.includes('website');
+  const wantsSocial = socialNetworks.length > 0 || socialOps.length > 0;
 
   // Stage 2: Parallel scrape of each contact's own official website (capped at 15 for speed)
   const scrapeTargets = discovered.filter(
@@ -708,12 +736,14 @@ async function runHybridSequential(reqBody: Record<string, any>) {
     })
   );
 
-  // Stage 3: Gemini Search Grounding gap-fill strictly on contacts still missing email/phone/address
+  // Stage 3: Gemini Search Grounding gap-fill strictly on contacts still missing requested fields
   const stillMissing = discovered
     .filter(
       (c) =>
         (wantsEmail && !c.email) ||
         (wantsPhone && !c.phone) ||
+        (wantsWebsite && !c.website) ||
+        (wantsSocial && !c.socialUrl) ||
         !c.address
     )
     .slice(0, 12);
@@ -722,18 +752,25 @@ async function runHybridSequential(reqBody: Record<string, any>) {
     return discovered;
   }
 
+  const requestedSocialText =
+    socialNetworks.length > 0
+      ? socialNetworks.join(', ')
+      : socialOps.join(', ');
+
   const enrichPrompt = `
-Using Google Search, find publicly listed contact details (email address, phone number, and street address) for these exact entities.
-NEVER guess or fabricate emails or phone numbers. Leave unknown fields empty "".
+Using Google Search, find publicly listed contact details (email address, phone number, street address, official website${wantsSocial ? `, and official social page URL on ${requestedSocialText}` : ''}) for these exact entities.
+NEVER guess or fabricate emails, phone numbers, or URLs. Leave unknown fields empty "".
 Return ONLY a valid JSON array with one object per entity using this exact schema:
-[{ "fullName": "", "email": "", "phone": "", "address": "", "city": "", "website": "", "sourceUrl": "" }]
+[{ "fullName": "", "email": "", "phone": "", "address": "", "city": "", "website": "", "socialUrl": "", "socialPlatform": "", "sourceUrl": "" }]
 
 ENTITIES:
 ${JSON.stringify(
   stillMissing.map((c) => ({
     fullName: c.fullName,
     company: c.company || '',
-    website: c.website || c.sourceUrl || '',
+    website: c.website || '',
+    socialUrl: c.socialUrl || '',
+    sourceUrl: c.sourceUrl || '',
     country: c.country || reqBody.countryName || '',
   }))
 )}
@@ -748,23 +785,41 @@ ${JSON.stringify(
       if (!found) continue;
       const foundName = String(found.fullName || '').trim().toLowerCase();
       const foundWebsite = String(found.website || '').trim().toLowerCase();
+      const foundSocial = String(found.socialUrl || '').trim().toLowerCase();
 
       const match = discovered.find((c) => {
         const cName = (c.fullName || '').trim().toLowerCase();
         const cSite = (c.website || '').trim().toLowerCase();
+        const cSocial = (c.socialUrl || '').trim().toLowerCase();
         return (
           (foundName && cName && (cName === foundName || cName.includes(foundName) || foundName.includes(cName))) ||
-          (foundWebsite && cSite && cSite === foundWebsite)
+          (foundWebsite && cSite && cSite === foundWebsite) ||
+          (foundSocial && cSocial && cSocial === foundSocial)
         );
       });
 
       if (!match) continue;
-      if (found.email && !match.email) match.email = String(found.email).trim().toLowerCase();
-      if (found.phone && !match.phone) match.phone = String(found.phone).trim();
-      if (found.address && !match.address) match.address = String(found.address).trim();
-      if (found.city && !match.city) match.city = String(found.city).trim();
-      if (found.website && !match.website) match.website = String(found.website).trim();
-      if (found.sourceUrl && !match.sourceUrl) match.sourceUrl = String(found.sourceUrl).trim();
+      const cleanEmail = String(found.email || '').trim().toLowerCase();
+      const cleanPhone = String(found.phone || '').trim();
+      const cleanAddress = String(found.address || '').trim();
+      const cleanCity = String(found.city || '').trim();
+      const cleanWebsite = String(found.website || '').trim();
+      const cleanSocialUrl = String(found.socialUrl || '').trim();
+      const cleanSocialPlatform = String(found.socialPlatform || '').trim().toLowerCase();
+      const cleanSourceUrl = String(found.sourceUrl || '').trim();
+
+      if (cleanEmail && !match.email) match.email = cleanEmail;
+      if (cleanPhone && !match.phone) match.phone = cleanPhone;
+      if (cleanAddress && !match.address) match.address = cleanAddress;
+      if (cleanCity && !match.city) match.city = cleanCity;
+      if (cleanWebsite && !match.website) match.website = cleanWebsite;
+      if (cleanSocialUrl && !match.socialUrl) {
+        match.socialUrl = cleanSocialUrl;
+        if (cleanSocialPlatform && !match.socialPlatform) {
+          match.socialPlatform = cleanSocialPlatform;
+        }
+      }
+      if (cleanSourceUrl && !match.sourceUrl) match.sourceUrl = cleanSourceUrl;
       match.grounded = true;
     }
   } catch (err) {
