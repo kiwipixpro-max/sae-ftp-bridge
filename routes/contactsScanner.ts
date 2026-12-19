@@ -260,7 +260,7 @@ function isJunkSerpSnippet(item: { title?: string; link?: string }): boolean {
   const title = String(item.title || '').trim();
 
   if (
-    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics)\/|\/search(?:[/?]|$)|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
+    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics|forums?|discussions?|questions?)\/|\/search(?:[/?]|$)|reddit\.com\/r\/[^/]+\/comments\/|quora\.com\/|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
       link
     )
   ) {
