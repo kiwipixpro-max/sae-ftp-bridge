@@ -384,6 +384,74 @@ async function fetchSerperOrganicPages({
   return items;
 }
 
+async function fetchFrenchGovCompanies({
+  query,
+  cityOrZip,
+  desiredCount,
+}: {
+  query: string;
+  cityOrZip?: string | undefined;
+  desiredCount: number;
+}): Promise<ReturnType<typeof normalizeContactItem>[]> {
+  const cleanQuery = query.replace(/\bfrance\b/gi, '').replace(/\s+/g, ' ').trim();
+  if (!cleanQuery) return [];
+
+  const perPage = Math.min(Math.max(desiredCount, 5), 25);
+  const url = new URL('https://recherche-entreprises.api.gouv.fr/search');
+  url.searchParams.set('q', cleanQuery);
+  url.searchParams.set('per_page', String(perPage));
+  if (cityOrZip && /^\d{5}$/.test(cityOrZip.trim())) {
+    url.searchParams.set('code_postal', cityOrZip.trim());
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+
+  try {
+    const res = await fetch(url.toString(), {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    const results: any[] = Array.isArray(data?.results) ? data.results : [];
+
+    return results.map((item) => {
+      const companyName = String(item.nom_complet || item.nom_raison_sociale || '').trim();
+      const siege = item.siege || {};
+      const firstDirigeant = Array.isArray(item.dirigeants) ? item.dirigeants[0] : null;
+      const managerName = firstDirigeant
+        ? [firstDirigeant.prenoms, firstDirigeant.nom].filter(Boolean).join(' ').trim()
+        : '';
+      const siren = String(item.siren || '').trim();
+
+      return normalizeContactItem(
+        {
+          fullName: managerName || companyName || 'Unknown Contact',
+          company: companyName || undefined,
+          jobTitle: firstDirigeant?.qualite || undefined,
+          address: siege.adresse ? String(siege.adresse).trim() : undefined,
+          postalCode: siege.code_postal ? String(siege.code_postal).trim() : undefined,
+          city: siege.libelle_commune ? String(siege.libelle_commune).trim() : undefined,
+          country: 'France',
+          sourceUrl: siren
+            ? `https://annuaire-entreprises.data.gouv.fr/entreprise/${siren}`
+            : undefined,
+          sourceLabel: 'INPI / Annuaire Entreprises',
+        },
+        'serp',
+        true
+      );
+    });
+  } catch (err) {
+    console.warn('[ContactsScanner] French Gov API warning:', err);
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 // --- BRAIN A: Gemini Search Grounding ---
 async function runBrainAGeminiGrounding(reqBody: Record<string, any>) {
   const {
@@ -463,6 +531,9 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
   const targetDirs: string[] = Array.isArray(directives.targetDirectories)
     ? directives.targetDirectories
     : [];
+  const useFrenchGovApi = Boolean(
+    directives.useFrenchGovApi && String(countryCode || '').toUpperCase() === 'FR'
+  );
 
   const hasSocial = socialOps.length > 0;
   const targetFields: string[] = Array.isArray(reqBody.targetFields)
@@ -502,7 +573,17 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
     collected.push(item);
   };
 
-  // 1. Google Maps / Places (also runs when explicitly checked alongside social filters)
+  // 0. Official French Business Registry API (INPI / SIRENE) when selected
+  if (useFrenchGovApi) {
+    const govResults = await fetchFrenchGovCompanies({
+      query: baseQuery,
+      cityOrZip: String(cityOrZip || '').trim() || undefined,
+      desiredCount: Math.min(desiredCount, 15),
+    });
+    govResults.forEach(pushUnique);
+  }
+
+  // 1. Google Maps / Places (structured local directory records with clean >10 pagination)
   if ((explicitGoogleSearch || (!hasSocial && wantsGoogleSearch)) && !isTargetedPerson) {
     const locationStr = [String(cityOrZip || '').trim(), String(countryName || '').trim()]
       .filter(Boolean)
@@ -554,19 +635,47 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
         organicQueries.push({ q: cleanBaseQuery, pages: 1 });
       }
       if (targetDirs.length > 0) {
-        const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
-        organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
+        const dirChunkSize = 3;
+        for (let i = 0; i < targetDirs.length; i += dirChunkSize) {
+          const chunk = targetDirs.slice(i, i + dirChunkSize);
+          const dirClause =
+            chunk.length === 1
+              ? `site:${chunk[0]}`
+              : `(${chunk.map((d) => `site:${d}`).join(' OR ')})`;
+          organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
+        }
       }
     } else if (wantsGoogleSearch) {
-      // Run open web search first so directories don't choke results
+      // Run open web search first, then chunk selected directories (max 3 domains per query)
       organicQueries.push({ q: cleanBaseQuery, pages: pagesNeeded });
       if (targetDirs.length > 0 && remaining > 5) {
-        const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
-        organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
+        const dirChunkSize = 3;
+        for (let i = 0; i < targetDirs.length; i += dirChunkSize) {
+          const chunk = targetDirs.slice(i, i + dirChunkSize);
+          const dirClause =
+            chunk.length === 1
+              ? `site:${chunk[0]}`
+              : `(${chunk.map((d) => `site:${d}`).join(' OR ')})`;
+          organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: 1 });
+        }
       }
     } else if (targetDirs.length > 0) {
-      const dirClause = `(${targetDirs.map((d) => `site:${d}`).join(' OR ')})`;
-      organicQueries.push({ q: `${cleanBaseQuery} ${dirClause}`.trim(), pages: pagesNeeded });
+      const dirChunkSize = 3;
+      const dirChunks: string[][] = [];
+      for (let i = 0; i < targetDirs.length; i += dirChunkSize) {
+        dirChunks.push(targetDirs.slice(i, i + dirChunkSize));
+      }
+      const pagesPerDirChunk = dirChunks.length === 1 ? pagesNeeded : 1;
+      for (const chunk of dirChunks) {
+        const dirClause =
+          chunk.length === 1
+            ? `site:${chunk[0]}`
+            : `(${chunk.map((d) => `site:${d}`).join(' OR ')})`;
+        organicQueries.push({
+          q: `${cleanBaseQuery} ${dirClause}`.trim(),
+          pages: pagesPerDirChunk,
+        });
+      }
     } else {
       organicQueries.push({ q: cleanBaseQuery, pages: pagesNeeded });
     }
