@@ -260,7 +260,7 @@ function isJunkSerpSnippet(item: { title?: string; link?: string }): boolean {
   const title = String(item.title || '').trim();
 
   if (
-    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics|forums?|discussions?|questions?)\/|\/search(?:[/?]|$)|reddit\.com\/r\/[^/]+\/comments\/|quora\.com\/|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
+    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics|forums?|discussions?|questions?)\/|\/search(?:[/?]|$)|instagram\.com\/(?:reel|reels)\/|reddit\.com\/r\/[^/]+\/comments\/|quora\.com\/|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
       link
     )
   ) {
@@ -573,9 +573,9 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
   const explicitGoogleSearch =
     Array.isArray(directories) && directories.includes('google_search');
   const wantsGoogleSearch =
-    !Array.isArray(directories) ||
-    directories.length === 0 ||
-    explicitGoogleSearch;
+    explicitGoogleSearch ||
+    ((!Array.isArray(directories) || directories.length === 0) &&
+      targetDirs.length === 0);
   const isTargetedPerson = Boolean(
     String(firstName || '').trim() ||
       String(emailOrDomain || '').trim() ||
@@ -658,7 +658,7 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
       }
 
       // When user also requested contact fields or directories, run parallel open-web/directory queries
-      if (explicitGoogleSearch || wantsExactContact) {
+      if (explicitGoogleSearch || (wantsExactContact && targetDirs.length === 0)) {
         organicQueries.push({ q: cleanBaseQuery, pages: 1 });
       }
       if (targetDirs.length > 0) {
