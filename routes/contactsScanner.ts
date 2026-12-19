@@ -64,17 +64,27 @@ async function callGemini({
     throw new Error('Missing GEMINI_API_KEY on backend server.');
   }
 
+  const primaryModel =
+    !GEMINI_MODEL || GEMINI_MODEL === 'gemini-3.5-flash-lite'
+      ? 'gemini-2.5-flash-lite'
+      : GEMINI_MODEL;
   const fallbackModel =
     process.env.GEMINI_SCANNER_FALLBACK_MODEL || 'gemini-2.5-flash';
   const modelsToTry =
-    GEMINI_MODEL === fallbackModel ? [GEMINI_MODEL] : [GEMINI_MODEL, fallbackModel];
+    primaryModel === fallbackModel ? [primaryModel] : [primaryModel, fallbackModel];
+
+  const generationConfig: Record<string, any> = {
+    temperature: 0.1,
+    maxOutputTokens: 8192,
+    thinkingConfig: { thinkingBudget: 0 },
+  };
+  if (!useGoogleSearch) {
+    generationConfig.responseMimeType = 'application/json';
+  }
 
   const body: Record<string, any> = {
     contents: [{ role: 'user', parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: 0.1,
-      maxOutputTokens: 8192,
-    },
+    generationConfig,
   };
 
   if (useGoogleSearch) {
@@ -83,7 +93,7 @@ async function callGemini({
 
   let lastErr: Error | null = null;
 
-  const timeoutMs = useGoogleSearch ? 16000 : 10000;
+  const timeoutMs = useGoogleSearch ? 14000 : 8000;
 
   for (const modelName of modelsToTry) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
@@ -109,6 +119,10 @@ async function callGemini({
         const errText = await res.text();
         lastErr = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 200)}`);
 
+        if (res.status === 404) {
+          break;
+        }
+
         const isTransient = res.status === 429 || res.status === 503 || res.status >= 500;
         if (!isTransient) {
           throw lastErr;
@@ -116,6 +130,7 @@ async function callGemini({
       } catch (err: any) {
         if (err?.name === 'AbortError') {
           lastErr = new Error(`Gemini request timed out after ${timeoutMs}ms (${modelName})`);
+          break;
         } else if (err === lastErr) {
           throw err;
         } else {
@@ -126,7 +141,7 @@ async function callGemini({
       }
 
       if (attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 700));
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
   }
@@ -499,10 +514,29 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
 
     const organicQueries: Array<{ q: string; pages: number }> = [];
 
-    if (hasSocial) {
+   if (hasSocial) {
       // Never intersect site:directory AND site:social in one query (causes 0 hits)
-      const socialClause = `(${socialOps.join(' OR ')})`;
-      organicQueries.push({ q: `${baseQuery} ${socialClause}`.trim(), pages: pagesNeeded });
+      // Chunk social operators (max 3 per query) to stay within Google operator limits
+      const chunkSize = 3;
+      const socialChunks: string[][] = [];
+      for (let i = 0; i < socialOps.length; i += chunkSize) {
+        socialChunks.push(socialOps.slice(i, i + chunkSize));
+      }
+      const pagesPerChunk =
+        socialChunks.length === 1
+          ? pagesNeeded
+          : desiredCount > socialChunks.length * 8
+          ? 2
+          : 1;
+
+      for (const chunk of socialChunks) {
+        const socialClause =
+          chunk.length === 1 ? chunk[0] : `(${chunk.join(' OR ')})`;
+        organicQueries.push({
+          q: `${baseQuery} ${socialClause}`.trim(),
+          pages: pagesPerChunk,
+        });
+      }
     } else if (wantsGoogleSearch) {
       // Run open web search first so directories don't choke results
       organicQueries.push({ q: baseQuery, pages: pagesNeeded });
@@ -525,18 +559,40 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
     const allSnippets: Array<{ idx: number; title: string; link: string; snippet: string }> = [];
     const seenLinks = new Set<string>();
 
-    for (const qPlan of organicQueries) {
-      const pageItems = await fetchSerperOrganicPages({
-        query: qPlan.q,
-        countryCode,
-        contentLanguage,
-        maxPages: qPlan.pages,
-      });
-      for (const item of pageItems) {
-        if (!seenLinks.has(item.link)) {
-          seenLinks.add(item.link);
-          allSnippets.push({ ...item, idx: allSnippets.length + 1 });
-        }
+    const settled = await Promise.allSettled(
+      organicQueries.map((qPlan) =>
+        fetchSerperOrganicPages({
+          query: qPlan.q,
+          countryCode,
+          contentLanguage,
+          maxPages: qPlan.pages,
+        })
+      )
+    );
+
+    const buckets: Array<Array<{ idx: number; title: string; link: string; snippet: string }>> = [];
+    let firstError: unknown = null;
+
+    for (const outcome of settled) {
+      if (outcome.status === 'fulfilled') {
+        buckets.push(outcome.value);
+      } else if (!firstError) {
+        firstError = outcome.reason;
+      }
+    }
+
+    if (buckets.length === 0 && firstError) {
+      throw firstError;
+    }
+
+    // Round-robin interleave across chunks so all selected networks are evenly represented
+    const maxBucketLen = buckets.reduce((max, b) => Math.max(max, b.length), 0);
+    for (let rank = 0; rank < maxBucketLen; rank++) {
+      for (const bucket of buckets) {
+        const item = bucket[rank];
+        if (!item || seenLinks.has(item.link)) continue;
+        seenLinks.add(item.link);
+        allSnippets.push({ ...item, idx: allSnippets.length + 1 });
       }
     }
 
