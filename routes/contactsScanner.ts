@@ -253,7 +253,34 @@ async function fetchSerperPlaces({
 }
 
 const JUNK_EMAIL_PATTERN =
-  /(?:noreply|no-reply|donotreply|sentry|wixpress|example\.com|test@|webmaster@|privacy@|gdpr@|@2x|\.(?:png|jpg|jpeg|gif|svg|webp|css|js)$)/i;
+  /(?:^[a-f0-9]{16,}@|^[0-9a-f]{8}-[0-9a-f]{4}-|noreply|no-reply|donotreply|mailer-daemon|postmaster|sentry|ingest\.|wixpress|exception|bugsnag|rollbar|datadog|example\.com|test@|webmaster@|privacy@|gdpr@|@2x|\.(?:png|jpg|jpeg|gif|svg|webp|css|js)$)/i;
+
+function isJunkSerpSnippet(item: { title?: string; link?: string }): boolean {
+  const link = String(item.link || '').trim().toLowerCase();
+  const title = String(item.title || '').trim();
+
+  if (
+    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics)\/|\/search(?:[/?]|$)|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
+      link
+    )
+  ) {
+    return true;
+  }
+
+  if (/^#\S+/.test(title)) {
+    return true;
+  }
+
+  if (
+    /(?:plus de \d+\s+(?:emplois|offres)|\b\d+\+?\s+(?:jobs|emplois)\s+(?:in|à|disponibles)\b)/i.test(
+      title
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 async function scrapeWebsiteContactInfo(
   websiteUrl: string
@@ -719,7 +746,7 @@ async function runBrainBSerpLlm(reqBody: Record<string, any>) {
     for (let rank = 0; rank < maxBucketLen; rank++) {
       for (const bucket of buckets) {
         const item = bucket[rank];
-        if (!item || seenLinks.has(item.link)) continue;
+        if (!item || seenLinks.has(item.link) || isJunkSerpSnippet(item)) continue;
         seenLinks.add(item.link);
         allSnippets.push({ ...item, idx: allSnippets.length + 1 });
       }
