@@ -978,11 +978,36 @@ router.post('/search', async (req: Request, res: Response) => {
       contacts = await runBrainAGeminiGrounding(req.body);
     }
 
-    return res.json({
-      contacts,
-      brainUsed: brainToRun,
-      fallbackUsed: false,
-    });
+    const reqCountryCode = String(req.body?.countryCode || '').trim().toUpperCase();
+  const reqCityOrZip = String(req.body?.cityOrZip || '').trim().toLowerCase();
+  const strictGeo = req.body?.strictGeo !== false;
+  const postalCodes = Array.from(
+    new Set((`${reqCityOrZip} ${String(req.body?.query || '')}`.match(/\b\d{4,5}\b/g) || []))
+  );
+
+  const filteredContacts = contacts.filter((c) => {
+    const hay = `${c.address || ''} ${c.city || ''} ${c.postalCode || ''} ${c.country || ''} ${c.website || ''}`.toLowerCase();
+    if (reqCountryCode === 'FR') {
+      const isSwiss =
+        /\b(suisse|switzerland|neuch[âa]tel|lausanne|gen[èe]ve|zurich|bern|basel|la chaux-de-fonds)\b/i.test(hay) ||
+        /\.ch(\/|$|\s)/i.test(String(c.website || '')) ||
+        /\b(1\d{3}|2[0-4]\d{2}|3\d{3}|8\d{3})\b/.test(String(c.postalCode || ''));
+      if (isSwiss) return false;
+    }
+    if (strictGeo && postalCodes.length > 0 && hay.trim()) {
+      const matchesZip = postalCodes.some((zip) => hay.includes(zip));
+      const cityWords = reqCityOrZip.replace(/\b\d{4,5}\b/g, ' ').split(/\s+/).filter((w) => w.length >= 3);
+      const matchesCity = cityWords.some((w) => hay.includes(w));
+      if (!matchesZip && !matchesCity && contacts.length > 2) return false;
+    }
+    return true;
+  });
+
+  return res.json({
+    contacts: filteredContacts.length > 0 ? filteredContacts : contacts,
+    brainUsed: brainToRun,
+    fallbackUsed: false,
+  });
   } catch (err: any) {
     console.error('[ContactsScanner] Search error:', err);
     return res.status(500).json({
