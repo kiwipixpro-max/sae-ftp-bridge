@@ -260,7 +260,7 @@ function isJunkSerpSnippet(item: { title?: string; link?: string }): boolean {
   const title = String(item.title || '').trim();
 
   if (
-    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics|forums?|discussions?|questions?)\/|\/search(?:[/?]|$)|instagram\.com\/(?:reel|reels)\/|reddit\.com\/r\/[^/]+\/comments\/|quora\.com\/|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
+    /(?:\/(?:tag|tags|hashtag|hashtags|explore\/tags|discover|topics|forums?|discussions?|questions?)\/|\/search(?:[/?]|$)|(?:youtube\.com|youtu\.be)\/(?:watch|shorts|live)(?:[/?]|$)|instagram\.com\/(?:p|reel|reels|tv)(?:\/|$)|tiktok\.com\/@[^/]+\/video(?:\/|$)|facebook\.com\/(?:reel|watch|story\.php|permalink\.php|photo)(?:[/?]|$)|x\.com\/[^/]+\/status(?:\/|$)|twitter\.com\/[^/]+\/status(?:\/|$)|reddit\.com\/r\/[^/]+\/comments\/|quora\.com\/|linkedin\.com\/jobs(?:\/|$)|indeed\.[^/]+\/(?:jobs|viewjob|q-|.*emplois))/i.test(
       link
     )
   ) {
