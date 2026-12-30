@@ -965,9 +965,87 @@ ${JSON.stringify(
   return discovered;
 }
 
+const SAE_SAFETY_ENDPOINT =
+  process.env.SAE_CONTENT_SAFETY_ENDPOINT ||
+  'https://sae-ftp-bridge.onrender.com/api/safeguard/verify';
+
+async function verifyServerScannerSafety(payload: {
+  text: string;
+  sourceModule: string;
+}): Promise<{ allowed: boolean; reason?: string }> {
+  const cleanText = payload.text.trim();
+  if (!cleanText) return { allowed: true };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const response = await fetch(SAE_SAFETY_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        text: cleanText,
+        sourceModule: payload.sourceModule,
+        channel: 'contacts_scanner',
+      }),
+    });
+
+    if (response.status === 403) {
+      const data = await response.json().catch(() => ({}));
+      return {
+        allowed: false,
+        reason: String(data?.reason || 'Blocked by SAE Content Safety policy.'),
+      };
+    }
+
+    if (!response.ok) {
+      return { allowed: true };
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (data && data.allowed === false) {
+      return {
+        allowed: false,
+        reason: String(data?.reason || 'Blocked by SAE Content Safety policy.'),
+      };
+    }
+    return { allowed: true };
+  } catch {
+    return { allowed: true };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 router.post('/search', async (req: Request, res: Response) => {
   try {
     const brainToRun = req.body?.brainToRun || 'gemini_grounding';
+    const safetyInput = [
+      req.body?.query,
+      req.body?.directives?.normalizedQuery,
+      req.body?.firstName,
+      req.body?.lastNameOrCompany,
+      req.body?.emailOrDomain,
+      req.body?.otherKeywords,
+      req.body?.customCategory,
+      req.body?.customSocial,
+      req.body?.customDirectory,
+    ]
+      .filter((v) => typeof v === 'string' && v.trim())
+      .join('\n');
+
+    const safety = await verifyServerScannerSafety({
+      text: safetyInput,
+      sourceModule: `contactsScanner:${brainToRun}`,
+    });
+    if (!safety.allowed) {
+      return res.status(403).json({
+        error: safety.reason || 'Request blocked by SAE Content Safety.',
+        blockedBySafety: true,
+        contacts: [],
+      });
+    }
+
     let contacts: ReturnType<typeof normalizeContactItem>[] = [];
 
     if (brainToRun === 'serp_llm') {
