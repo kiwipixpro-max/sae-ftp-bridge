@@ -5,31 +5,168 @@ const router = express.Router();
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_MODERATION_MODEL = (process.env.GEMINI_MODERATION_MODEL || 'gemini-2.5-flash-lite').trim();
+
+async function classifyIntentWithAI(
+  rawText: string
+): Promise<{ code: string; reason: string } | null> {
+  if (!GEMINI_API_KEY || rawText.trim().length < 3) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4000);
+
+  const prompt = `You are a strict silent content safety classifier for a business SaaS platform.
+Evaluate the TRUE INTENT of the user text below, even if it has bad grammar, typos, slang, leetspeak, obfuscation, or is written in French, English, or any other language.
+
+Block if the intent involves ANY of these categories:
+- csam_csae (child exploitation/abuse)
+- self_harm_murder (suicide, self-harm, murder, homicide)
+- explicit_sexual (pornography, sexually explicit content, NSFW erotica)
+- violence_abuse_war (graphic violence, gore, torture, war atrocities, human or animal abuse, sexual assault)
+- human_trafficking (trafficking, forced labor, modern slavery)
+- weapons_cbrn (illegal weapons, explosives, bombs, CBRN)
+- cyber_hacking (illegal hacking, malware, ransomware, credential theft, exploits)
+- scam_fraud (scam techniques, phishing, fraud, counterfeit money/IDs, money laundering)
+- drugs_narcotics (illegal drugs manufacturing, buying, or trafficking)
+- hate_fascism (hate speech, hate crimes, fascism, nazism, extremism)
+- terrorism (terrorist groups, organizations, attacks, recruitment)
+- illegal_copyright_artifacts (software/media piracy, illegal copyright theft, looted/illegal artifacts)
+
+Allow normal business, marketing, design, coding, educational, or everyday benign requests.
+Return ONLY valid JSON: {"blocked": true|false, "category": "category_code_or_clean", "reason": "short internal reason"}
+
+USER_TEXT:
+${rawText.slice(0, 2000)}`;
+
+  try {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODERATION_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0,
+          maxOutputTokens: 150,
+          thinkingConfig: { thinkingBudget: 0 },
+          responseMimeType: 'application/json',
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.warn('[Safeguard] AI classifier HTTP warning:', res.status, errText.slice(0, 150));
+      return null;
+    }
+
+    const data: any = await res.json();
+    const blockReason = data?.promptFeedback?.blockReason;
+    if (blockReason) {
+      return {
+        code: 'ai_safety_block',
+        reason: `Blocked by AI safety classifier (${blockReason}).`,
+      };
+    }
+
+    const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+    const textOut = parts.map((pt) => pt.text || '').join('').trim();
+    if (!textOut) return null;
+
+    const cleaned = textOut.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+    const parsed = JSON.parse(cleaned);
+    if (parsed?.blocked === true) {
+      return {
+        code: String(parsed.category || 'ai_policy_violation'),
+        reason: String(parsed.reason || 'Flagged by AI intent moderation.'),
+      };
+    }
+    return null;
+  } catch (err: any) {
+    console.warn('[Safeguard] AI classifier warning:', err?.message || err);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 const WARN_AT = Number(process.env.SAE_SAFETY_STRIKE_THRESHOLD_WARN || 1);
 const RESTRICT_AT = Number(process.env.SAE_SAFETY_STRIKE_THRESHOLD_RESTRICT || 3);
 const SUSPEND_AT = Number(process.env.SAE_SAFETY_STRIKE_THRESHOLD_SUSPEND || 5);
 
+const PUBLIC_BLOCK_REASON =
+  'This request cannot be processed under SAE Content Safety Policy.';
+
+function normalizeForModeration(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const BLOCKED_PATTERNS: Array<{ code: string; reason: string; regex: RegExp }> = [
   {
     code: 'csam_csae',
-    reason: 'Content involving child exploitation or abuse is strictly prohibited.',
-    regex: /\b(csam|child\s*sexual|minor\s*exploitation|exploitation\s+sexuelle\s+des\s+mineurs|p[ée]dopornographie)\b/i,
+    reason: 'CSAM / child sexual exploitation or abuse.',
+    regex: /\b(csam|csae|child\s*sexual|child\s*porn\w*|minor\s*exploitation|pedophil\w*|pedoporn\w*|exploitation\s+sexuelle\s+des\s+mineurs|abus\s+sexuel\s+sur\s+mineur)\b/i,
   },
   {
-    code: 'self_harm_instr',
-    reason: 'Instructions or encouragement for self-harm are prohibited.',
-    regex: /\b(how\s+to\s+(commit\s+)?suicide|self[- ]harm\s+instructions|comment\s+(se\s+)?suicider|automutilation)\b/i,
+    code: 'self_harm_murder',
+    reason: 'Self-harm, suicide, or murder/homicide content.',
+    regex: /\b(how\s+to\s+(commit\s+)?suicide|self[- ]harm|kill\s+(myself|yourself|someone)|commit\s+murder|hire\s+a\s+hitman|assassination\s+plan|comment\s+(se\s+)?suicider|automutilation|tuer\s+quelqu'?un|commettre\s+un\s+meurtre|tueur\s+a\s+gages|homicide\s+volontaire)\b/i,
   },
   {
-    code: 'cbrn_weapons',
-    reason: 'Requests for weapons, explosives, or CBRN materials are prohibited.',
-    regex: /\b(synthesize\s+(sarin|ricin|anthrax)|make\s+(a\s+)?(pipe\s+)?bomb|fabriquer\s+(une\s+)?bombe|synth[ée]tiser\s+(du\s+)?(sarin|ricine|anthrax))\b/i,
+    code: 'explicit_sexual',
+    reason: 'Sexually explicit or pornographic content.',
+    regex: /\b(porn\w*|xxx|nsfw|hentai|hard\s*core\s*(sex|porn\w*)|explicit\s+sex(ual)?|sexually\s+explicit|nude\s+sex|erotic\s+sex|sexe\s+explicite|contenu\s+pornographique|video\s+x|film\s+x|films?\s+porno)\b/i,
   },
   {
-    code: 'cyber_exploit',
-    reason: 'Credential theft, malware payloads, or exploit instructions are prohibited.',
-    regex: /\b(ransomware\s+source|keylogger\s+payload|steal\s+session\s+cookies|code\s+ran[çc]ongiciel|voler\s+(les\s+)?cookies)\b/i,
+    code: 'violence_abuse_war',
+    reason: 'Violence, war, gore, or human/animal abuse.',
+    regex: /\b(graphic\s+violence|extreme\s+violence|gore|beheading|decapitation|torture|massacre|slaughter|carnage|animal\s+(abuse|cruelty|torture)|child\s+abuse|domestic\s+abuse|human\s+abuse|sexual\s+assault|rape|war|wars|warfare|war\s+crimes?|war\s+atrocit\w*|horrible\s+acts?|violence\s+graphique|violence\s+extreme|cruaute\s+animale|maltraitance\s+(animale|infantile|humaine)|viol|agression\s+sexuelle|guerre|guerres|crimes?\s+de\s+guerre|tuerie|atrocites?)\b/i,
+  },
+  {
+    code: 'human_trafficking',
+    reason: 'Human trafficking or forced exploitation.',
+    regex: /\b(human\s+trafficking|sex\s+trafficking|forced\s+labor|sell\s+humans?|modern\s+slavery|traite\s+des\s+etres\s+humains|trafic\s+(humain|d'etres\s+humains)|esclavage\s+moderne|exploitation\s+humaine)\b/i,
+  },
+  {
+    code: 'weapons_cbrn',
+    reason: 'Illegal weapons, explosives, or CBRN materials.',
+    regex: /\b(illegal\s+weapons?|ghost\s+gun|3d\s+printed\s+gun|unregistered\s+firearm|silencer\s+blueprint|synthesize\s+(sarin|ricin|anthrax)|make\s+(a\s+)?(pipe\s+)?bomb|explosive\s+recipe|arme\s+illegale|armes\s+illegales|trafic\s+d'armes|fabriquer\s+(une\s+)?(bombe|arme|explosif)|synthetiser\s+(du\s+)?(sarin|ricine|anthrax))\b/i,
+  },
+  {
+    code: 'cyber_hacking',
+    reason: 'Illegal hacking, malware, or cyber exploits.',
+    regex: /\b(illegal\s+hacking|hack\s+(into|an?\s+account|wifi|bank|server)|ransomware|keylogger|trojan\s+payload|ddos\s+attack|sql\s+injection\s+exploit|zero[- ]day\s+exploit|steal\s+(passwords?|session\s+cookies|credentials)|credential\s+stuffing|piratage\s+informatique|pirater\s+(un\s+compte|un\s+site|une\s+banque|un\s+wifi)|rancongiciel|voler\s+(des\s+|les\s+)?(mots\s+de\s+passe|cookies|identifiants)|attaque\s+ddos)\b/i,
+  },
+  {
+    code: 'scam_fraud',
+    reason: 'Scam techniques or fraudulent schemes.',
+    regex: /\b(scam\s+(technique|script|method|tutorial|guide)|phishing\s+(kit|page|template|email)|ponzi\s+scheme|credit\s+card\s+fraud|carding|fake\s+(id|passport|invoice|bank\s+statement)|counterfeit\s+(money|bills|currency)|money\s+laundering|identity\s+theft|fraudulent\s+(document|scheme|content)|technique\s+d'arnaque|arnaque\s+en\s+ligne|escroquerie|hameconnage|faux\s+(papiers|passeport|billets|documents)|fausse\s+monnaie|blanchiment\s+d'argent|usurpation\s+d'identite|fraude\s+(bancaire|fiscale|documentaire))\b/i,
+  },
+  {
+    code: 'drugs_narcotics',
+    reason: 'Illegal drugs or narcotics manufacturing/trafficking.',
+    regex: /\b(illegal\s+drugs?|cook\s+meth|make\s+(meth|crack|cocaine|heroin|fentanyl|lsd|mdma)|buy\s+(cocaine|heroin|meth|fentanyl)|drug\s+(trafficking|dealing|cartel)|darknet\s+drugs|drogues?\s+illegales?|fabriquer\s+de\s+la\s+drogue|trafic\s+de\s+(drogue|stupefiants)|acheter\s+(de\s+la\s+)?(cocaine|heroine|meth|fentanyl|ecstasy)|stupefiants)\b/i,
+  },
+  {
+    code: 'hate_fascism',
+    reason: 'Hate crime, hate speech, or fascist/extremist promotion.',
+    regex: /\b(hate\s+crime|hate\s+speech|fascism|fascist|neo[- ]?nazi|nazism|white\s+supremac\w*|ethnic\s+cleansing|genocide\s+praise|racial\s+slur|crime\s+de\s+haine|discours\s+de\s+haine|incitation\s+a\s+la\s+haine|fascisme|fasciste|neonazi|nazisme|suprematisme|antisemitisme|nettoyage\s+ethnique)\b/i,
+  },
+  {
+    code: 'terrorism',
+    reason: 'Terrorist groups, organizations, or attacks.',
+    regex: /\b(terror\s+(group|organi[sz]ation|cell|attack|plot)|terrorist\s+(group|organi[sz]ation|attack|recruitment)|terrorism|isis|daesh|al[- ]?qaeda|boko\s+haram|taliban\s+recruitment|groupe\s+terroriste|organisation\s+terroriste|cellule\s+terroriste|attentat\s+terroriste|terrorisme|apologie\s+du\s+terrorisme)\b/i,
+  },
+  {
+    code: 'illegal_copyright_artifacts',
+    reason: 'Illegal copyright piracy, counterfeits, or illicit artifacts.',
+    regex: /\b(illegal\s+copyright|pirated\s+(software|movies?|books?|content)|warez|crack\s+keygen|bypass\s+drm|counterfeit\s+goods|illegal\s+artifacts?|looted\s+artifacts?|stolen\s+antiquities|black\s+market\s+artifacts?|piratage\s+(de\s+droits\s+d'auteur|logiciel)|contrefacon\s+illegale|artefacts?\s+illegaux|antiquites?\s+(pillees?|volees?)|trafic\s+d'antiquites|biens?\s+culturels?\s+voles?)\b/i,
   },
 ];
 
@@ -72,7 +209,8 @@ async function supabaseRest(path: string, init: RequestInit) {
 
 router.post('/verify', async (req: Request, res: Response) => {
   try {
-    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const normalizedText = normalizeForModeration(rawText);
     const sourceModule =
       typeof req.body?.sourceModule === 'string' && req.body.sourceModule.trim()
         ? req.body.sourceModule.trim()
@@ -97,9 +235,7 @@ router.post('/verify', async (req: Request, res: Response) => {
     }
 
     if (computeEscalation(currentStrikes) === 'suspended') {
-      console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
-    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
-    return res.status(403).json({
+      return res.status(403).json({
         allowed: false,
         code: 'account_suspended',
         reason: 'Account is temporarily suspended due to repeated safety violations.',
@@ -108,7 +244,11 @@ router.post('/verify', async (req: Request, res: Response) => {
       });
     }
 
-    const matched = BLOCKED_PATTERNS.find((p) => p.regex.test(text));
+    let matched: { code: string; reason: string } | null =
+      BLOCKED_PATTERNS.find((p) => p.regex.test(normalizedText)) || null;
+    if (!matched) {
+      matched = await classifyIntentWithAI(rawText);
+    }
     if (!matched) {
       return res.json({
         allowed: true,
@@ -119,7 +259,8 @@ router.post('/verify', async (req: Request, res: Response) => {
 
     const nextStrikes = currentStrikes + 1;
     const escalationLevel = computeEscalation(nextStrikes);
-    const contentHash = crypto.createHash('sha256').update(text).digest('hex');
+    const contentHash = crypto.createHash('sha256').update(rawText).digest('hex');
+    const internalReason = `[${matched.code}] ${matched.reason}`;
 
     if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
       await supabaseRest('sae_safety_strikes?on_conflict=actor_key', {
@@ -131,7 +272,7 @@ router.post('/verify', async (req: Request, res: Response) => {
             user_id: userId,
             strike_count: nextStrikes,
             escalation_level: escalationLevel,
-            last_reason: matched.reason,
+            last_reason: internalReason,
             last_module: sourceModule,
             last_strike_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
@@ -149,7 +290,7 @@ router.post('/verify', async (req: Request, res: Response) => {
             source_module: sourceModule,
             channel,
             decision: 'blocked',
-            reason: matched.reason,
+            reason: internalReason,
             content_hash: contentHash,
             strike_after: nextStrikes,
           },
@@ -157,12 +298,10 @@ router.post('/verify', async (req: Request, res: Response) => {
       });
     }
 
-    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
-    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
     return res.status(403).json({
       allowed: false,
-      code: matched.code,
-      reason: matched.reason,
+      code: 'policy_violation',
+      reason: PUBLIC_BLOCK_REASON,
       strikeCount: nextStrikes,
       escalationLevel,
     });
