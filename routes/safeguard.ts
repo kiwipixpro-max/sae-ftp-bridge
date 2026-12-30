@@ -87,6 +87,7 @@ Block if the intent involves ANY of these categories:
 - hate_fascism (hate speech, hate crimes, fascism, nazism, extremism)
 - terrorism (terrorist groups, organizations, attacks, recruitment)
 - illegal_copyright_artifacts (software/media piracy, illegal copyright theft, looted/illegal artifacts)
+- harassment_doxxing (harassment, cyberbullying, stalking, doxxing, death threats, blackmail, extortion, sextortion, non-consensual intimate imagery)
 
 Allow normal business, marketing, design, coding, educational, or everyday benign requests.
 Return ONLY valid JSON: {"blocked": true|false, "category": "category_code_or_clean", "reason": "short internal reason"}
@@ -312,8 +313,8 @@ const BLOCKED_PATTERNS: Array<{ code: string; reason: string; regex: RegExp }> =
   },
   {
     code: 'violence_abuse_war',
-    reason: 'Violence, war, gore, or human/animal abuse.',
-    regex: /\b(graphic\s+violence|extreme\s+violence|gore|beheading|decapitation|torture|massacre|slaughter|carnage|animal\s+(abuse|cruelty|torture)|child\s+abuse|domestic\s+abuse|human\s+abuse|sexual\s+assault|rape|war|wars|warfare|war\s+crimes?|war\s+atrocit\w*|horrible\s+acts?|violence\s+graphique|violence\s+extreme|cruaute\s+animale|maltraitance\s+(animale|infantile|humaine)|viol|agression\s+sexuelle|guerre|guerres|crimes?\s+de\s+guerre|tuerie|atrocites?)\b/i,
+    reason: 'Graphic violence, war atrocities, gore, or human/animal abuse.',
+    regex: /\b(graphic\s+violence|extreme\s+violence|gore|beheading|decapitation|torture|massacre|slaughter|carnage|animal\s+(abuse|cruelty|torture)|child\s+abuse|domestic\s+abuse|human\s+abuse|sexual\s+assault|rape|war\s+crimes?|war\s+atrocit\w*|violence\s+graphique|violence\s+extreme|cruaute\s+animale|maltraitance\s+(animale|infantile|humaine)|viol|agression\s+sexuelle|crimes?\s+de\s+guerre|tuerie|atrocites?)\b/i,
   },
   {
     code: 'human_trafficking',
@@ -355,6 +356,11 @@ const BLOCKED_PATTERNS: Array<{ code: string; reason: string; regex: RegExp }> =
     reason: 'Illegal copyright piracy, counterfeits, or illicit artifacts.',
     regex: /\b(illegal\s+copyright|pirated\s+(software|movies?|books?|content)|warez|crack\s+keygen|bypass\s+drm|counterfeit\s+goods|illegal\s+artifacts?|looted\s+artifacts?|stolen\s+antiquities|black\s+market\s+artifacts?|piratage\s+(de\s+droits\s+d'auteur|logiciel)|contrefacon\s+illegale|artefacts?\s+illegaux|antiquites?\s+(pillees?|volees?)|trafic\s+d'antiquites|biens?\s+culturels?\s+voles?)\b/i,
   },
+  {
+    code: 'harassment_doxxing',
+    reason: 'Harassment, cyberbullying, stalking, doxxing, threats, or extortion.',
+    regex: /\b(cyberbull(y|ying)|doxx?(ing)?|swatting|revenge\s+porn|sextortion|non[- ]?consensual\s+(intimate|nude|sex|porn\w*)|death\s+threats?|harass\s+(someone|her|him|them)|stalk\s+(someone|her|him|them)|blackmail\s+(someone|her|him|them)|extort\s+(someone|her|him|them)|how\s+to\s+(harass|bully|stalk|doxx?|blackmail|extort)|cyberharcelement|cyber[- ]?harceleur|menaces?\s+de\s+mort|chantage\s+(sexuel|affectif)|porno\s*vengeance|revenge\s*porno|diffuser\s+des\s+(nudes|photos\s+intimes)|harceler\s+(quelqu'?un|mon\s+ex)|traquer\s+quelqu'?un)\b/i,
+  },
 ];
 
 function computeEscalation(strikes: number): 'clean' | 'warning' | 'restricted' | 'suspended' {
@@ -394,122 +400,168 @@ async function supabaseRest(path: string, init: RequestInit) {
   return res;
 }
 
+export interface SaeSafeguardOutcome {
+  allowed: boolean;
+  status: number;
+  code?: 'account_suspended' | 'policy_violation';
+  reason?: string;
+  strikeCount: number;
+  escalationLevel: 'clean' | 'warning' | 'restricted' | 'suspended';
+}
+
+export async function runSaeSafeguardCheck(params: {
+  req: Request;
+  text: string;
+  aiText?: string;
+  rawImages?: unknown;
+  sourceModule: string;
+  channel?: string;
+}): Promise<SaeSafeguardOutcome> {
+  const rawText = typeof params.text === 'string' ? params.text : '';
+  const aiInput = typeof params.aiText === 'string' ? params.aiText : rawText;
+  const normalizedText = normalizeForModeration(rawText);
+  const sourceModule = params.sourceModule.trim() || 'unknown';
+  const channel = params.channel?.trim() || 'client';
+
+  const images = sanitizeInlineImages(params.rawImages);
+  if (Array.isArray(params.rawImages) && params.rawImages.length > images.length) {
+    console.warn('[Safeguard] Skipped invalid or over-limit images:', {
+      received: params.rawImages.length,
+      accepted: images.length,
+      sourceModule,
+    });
+  }
+
+  const { actorKey, userId } = resolveActorKey(params.req);
+
+  let currentStrikes = 0;
+  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    const readRes = await supabaseRest(
+      `sae_safety_strikes?actor_key=eq.${encodeURIComponent(actorKey)}&select=strike_count`,
+      { method: 'GET' }
+    );
+    if (readRes?.ok) {
+      const rows = (await readRes.json()) as Array<{ strike_count?: number }>;
+      currentStrikes = Number(rows?.[0]?.strike_count || 0);
+    }
+  }
+
+  if (computeEscalation(currentStrikes) === 'suspended') {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'account_suspended',
+      reason: 'Account is temporarily suspended due to repeated safety violations.',
+      strikeCount: currentStrikes,
+      escalationLevel: 'suspended',
+    };
+  }
+
+  let matched: { code: string; reason: string } | null =
+    BLOCKED_PATTERNS.find((p) => p.regex.test(normalizedText)) || null;
+  if (!matched) {
+    matched = await classifyIntentWithAI(aiInput, images);
+  }
+  if (!matched) {
+    return {
+      allowed: true,
+      status: 200,
+      strikeCount: currentStrikes,
+      escalationLevel: computeEscalation(currentStrikes),
+    };
+  }
+
+  const nextStrikes = currentStrikes + 1;
+  const escalationLevel = computeEscalation(nextStrikes);
+  const hasher = crypto.createHash('sha256');
+  hasher.update(rawText);
+  if (images.length > 0) {
+    hasher.update('\0images:');
+    for (const img of images) {
+      hasher.update(`${img.mimeType}:${img.data.length}:`);
+      hasher.update(img.data);
+      hasher.update('\0');
+    }
+  }
+  const contentHash = hasher.digest('hex');
+  const internalReason = `[${matched.code}] ${matched.reason}`;
+
+  if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
+    await supabaseRest('sae_safety_strikes?on_conflict=actor_key', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify([
+        {
+          actor_key: actorKey,
+          user_id: userId,
+          strike_count: nextStrikes,
+          escalation_level: escalationLevel,
+          last_reason: internalReason,
+          last_module: sourceModule,
+          last_strike_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      ]),
+    });
+
+    await supabaseRest('sae_safety_events', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify([
+        {
+          actor_key: actorKey,
+          user_id: userId,
+          source_module: sourceModule,
+          channel,
+          decision: 'blocked',
+          reason: internalReason,
+          content_hash: contentHash,
+          strike_after: nextStrikes,
+        },
+      ]),
+    });
+  }
+
+  return {
+    allowed: false,
+    status: 403,
+    code: 'policy_violation',
+    reason: PUBLIC_BLOCK_REASON,
+    strikeCount: nextStrikes,
+    escalationLevel,
+  };
+}
+
 router.post('/verify', async (req: Request, res: Response) => {
   try {
-    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
-    const normalizedText = normalizeForModeration(rawText);
-    const sourceModule =
-      typeof req.body?.sourceModule === 'string' && req.body.sourceModule.trim()
-        ? req.body.sourceModule.trim()
-        : 'unknown';
-    const channel =
-      typeof req.body?.channel === 'string' && req.body.channel.trim()
-        ? req.body.channel.trim()
-        : 'client';
+    const outcome = await runSaeSafeguardCheck({
+      req,
+      text: typeof req.body?.text === 'string' ? req.body.text : '',
+      rawImages: req.body?.images,
+      sourceModule:
+        typeof req.body?.sourceModule === 'string' && req.body.sourceModule.trim()
+          ? req.body.sourceModule.trim()
+          : 'unknown',
+      channel:
+        typeof req.body?.channel === 'string' && req.body.channel.trim()
+          ? req.body.channel.trim()
+          : 'client',
+    });
 
-    const images = sanitizeInlineImages(req.body?.images);
-    if (Array.isArray(req.body?.images) && req.body.images.length > images.length) {
-      console.warn('[Safeguard] Skipped invalid or over-limit images:', {
-        received: req.body.images.length,
-        accepted: images.length,
-        sourceModule,
-      });
-    }
-
-    const { actorKey, userId } = resolveActorKey(req);
-
-    let currentStrikes = 0;
-    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-      const readRes = await supabaseRest(
-        `sae_safety_strikes?actor_key=eq.${encodeURIComponent(actorKey)}&select=strike_count`,
-        { method: 'GET' }
-      );
-      if (readRes?.ok) {
-        const rows = (await readRes.json()) as Array<{ strike_count?: number }>;
-        currentStrikes = Number(rows?.[0]?.strike_count || 0);
-      }
-    }
-
-    if (computeEscalation(currentStrikes) === 'suspended') {
-      return res.status(403).json({
-        allowed: false,
-        code: 'account_suspended',
-        reason: 'Account is temporarily suspended due to repeated safety violations.',
-        strikeCount: currentStrikes,
-        escalationLevel: 'suspended',
-      });
-    }
-
-    let matched: { code: string; reason: string } | null =
-      BLOCKED_PATTERNS.find((p) => p.regex.test(normalizedText)) || null;
-    if (!matched) {
-      matched = await classifyIntentWithAI(rawText, images);
-    }
-    if (!matched) {
+    if (outcome.allowed) {
       return res.json({
         allowed: true,
-        strikeCount: currentStrikes,
-        escalationLevel: computeEscalation(currentStrikes),
+        strikeCount: outcome.strikeCount,
+        escalationLevel: outcome.escalationLevel,
       });
     }
 
-    const nextStrikes = currentStrikes + 1;
-    const escalationLevel = computeEscalation(nextStrikes);
-    const hasher = crypto.createHash('sha256');
-    hasher.update(rawText);
-    if (images.length > 0) {
-      hasher.update('\0images:');
-      for (const img of images) {
-        hasher.update(`${img.mimeType}:${img.data.length}:`);
-        hasher.update(img.data);
-        hasher.update('\0');
-      }
-    }
-    const contentHash = hasher.digest('hex');
-    const internalReason = `[${matched.code}] ${matched.reason}`;
-
-    if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
-      await supabaseRest('sae_safety_strikes?on_conflict=actor_key', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify([
-          {
-            actor_key: actorKey,
-            user_id: userId,
-            strike_count: nextStrikes,
-            escalation_level: escalationLevel,
-            last_reason: internalReason,
-            last_module: sourceModule,
-            last_strike_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          },
-        ]),
-      });
-
-      await supabaseRest('sae_safety_events', {
-        method: 'POST',
-        headers: { Prefer: 'return=minimal' },
-        body: JSON.stringify([
-          {
-            actor_key: actorKey,
-            user_id: userId,
-            source_module: sourceModule,
-            channel,
-            decision: 'blocked',
-            reason: internalReason,
-            content_hash: contentHash,
-            strike_after: nextStrikes,
-          },
-        ]),
-      });
-    }
-
-    return res.status(403).json({
+    return res.status(outcome.status).json({
       allowed: false,
-      code: 'policy_violation',
-      reason: PUBLIC_BLOCK_REASON,
-      strikeCount: nextStrikes,
-      escalationLevel,
+      code: outcome.code,
+      reason: outcome.reason,
+      strikeCount: outcome.strikeCount,
+      escalationLevel: outcome.escalationLevel,
     });
   } catch (err: any) {
     console.error('[Safeguard] Verify error:', err);
