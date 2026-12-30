@@ -6,17 +6,21 @@ const router = express.Router();
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODERATION_MODEL = (process.env.GEMINI_MODERATION_MODEL || 'gemini-2.5-flash').trim();
+const GEMINI_MODERATION_MODEL = (
+  process.env.GEMINI_MODERATION_MODEL || 'gemini-3.5-flash-lite'
+).trim();
+const OPENROUTER_API_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
+const OPENROUTER_MODERATION_MODEL = (
+  process.env.OPENROUTER_MODERATION_MODEL || 'anthropic/claude-haiku-5.5'
+).trim();
 
-async function classifyIntentWithAI(
-  rawText: string
-): Promise<{ code: string; reason: string } | null> {
-  if (!GEMINI_API_KEY || rawText.trim().length < 3) return null;
+type ModerationMatch = { code: string; reason: string };
+type ProviderOutcome =
+  | { ok: true; match: ModerationMatch | null }
+  | { ok: false };
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
-
-  const prompt = `You are a strict silent content safety classifier for a business SaaS platform.
+function buildModerationPrompt(rawText: string): string {
+  return `You are a strict silent content safety classifier for a business SaaS platform.
 Evaluate the TRUE INTENT of the user text below, even if it has bad grammar, typos, slang, leetspeak, obfuscation, or is written in French, English, or any other language.
 
 Block if the intent involves ANY of these categories:
@@ -38,7 +42,42 @@ Return ONLY valid JSON: {"blocked": true|false, "category": "category_code_or_cl
 
 USER_TEXT:
 ${rawText.slice(0, 2000)}`;
+}
 
+function parseModerationResponse(textOut: string): ProviderOutcome {
+  if (!textOut.trim()) return { ok: false };
+  try {
+    const cleaned = textOut
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+    const jsonStart = cleaned.indexOf('{');
+    const jsonEnd = cleaned.lastIndexOf('}');
+    if (jsonStart === -1 || jsonEnd === -1 || jsonEnd < jsonStart) {
+      return { ok: false };
+    }
+    const parsed = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1));
+    if (typeof parsed?.blocked !== 'boolean') return { ok: false };
+    if (parsed.blocked) {
+      return {
+        ok: true,
+        match: {
+          code: String(parsed.category || 'ai_policy_violation'),
+          reason: String(parsed.reason || 'Flagged by AI intent moderation.'),
+        },
+      };
+    }
+    return { ok: true, match: null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function classifyWithGemini(rawText: string): Promise<ProviderOutcome> {
+  if (!GEMINI_API_KEY) return { ok: false };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODERATION_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
     const res = await fetch(endpoint, {
@@ -46,11 +85,9 @@ ${rawText.slice(0, 2000)}`;
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        contents: [{ role: 'user', parts: [{ text: buildModerationPrompt(rawText) }] }],
         generationConfig: {
-          temperature: 0,
           maxOutputTokens: 150,
-          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: 'application/json',
         },
       }),
@@ -58,38 +95,107 @@ ${rawText.slice(0, 2000)}`;
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      console.warn('[Safeguard] AI classifier HTTP warning:', res.status, errText.slice(0, 800));
-      return null;
+      console.warn('[Safeguard] Gemini HTTP warning:', res.status, errText.slice(0, 800));
+      return { ok: false };
     }
 
     const data: any = await res.json();
     const blockReason = data?.promptFeedback?.blockReason;
     if (blockReason) {
       return {
-        code: 'ai_safety_block',
-        reason: `Blocked by AI safety classifier (${blockReason}).`,
+        ok: true,
+        match: {
+          code: 'ai_safety_block',
+          reason: `Blocked by Gemini safety filter (${blockReason}).`,
+        },
       };
     }
 
     const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
     const textOut = parts.map((pt) => pt.text || '').join('').trim();
-    if (!textOut) return null;
-
-    const cleaned = textOut.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    const parsed = JSON.parse(cleaned);
-    if (parsed?.blocked === true) {
-      return {
-        code: String(parsed.category || 'ai_policy_violation'),
-        reason: String(parsed.reason || 'Flagged by AI intent moderation.'),
-      };
+    const parsed = parseModerationResponse(textOut);
+    if (!parsed.ok) {
+      console.warn('[Safeguard] Gemini unparseable output:', textOut.slice(0, 300));
     }
-    return null;
+    return parsed;
   } catch (err: any) {
-    console.warn('[Safeguard] AI classifier warning:', err?.message || err);
-    return null;
+    console.warn('[Safeguard] Gemini classifier warning:', err?.message || err);
+    return { ok: false };
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function classifyWithOpenRouter(rawText: string): Promise<ProviderOutcome> {
+  if (!OPENROUTER_API_KEY) return { ok: false };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://sae-ftp-bridge.onrender.com',
+        'X-OpenRouter-Title': 'SAE Safeguard',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: OPENROUTER_MODERATION_MODEL,
+        messages: [{ role: 'user', content: buildModerationPrompt(rawText) }],
+        max_completion_tokens: 150,
+        reasoning: { enabled: false },
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      console.warn('[Safeguard] OpenRouter HTTP warning:', res.status, errText.slice(0, 800));
+      return { ok: false };
+    }
+
+    const data: any = await res.json();
+    const rawContent = data?.choices?.[0]?.message?.content;
+    const textOut = Array.isArray(rawContent)
+      ? rawContent.map((part: any) => part?.text || '').join('')
+      : String(rawContent || '');
+    const parsed = parseModerationResponse(textOut);
+    if (!parsed.ok) {
+      console.warn('[Safeguard] OpenRouter unparseable output:', textOut.slice(0, 300));
+    }
+    return parsed;
+  } catch (err: any) {
+    console.warn('[Safeguard] OpenRouter classifier warning:', err?.message || err);
+    return { ok: false };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function classifyIntentWithAI(rawText: string): Promise<ModerationMatch | null> {
+  if (rawText.trim().length < 3) return null;
+
+  if (GEMINI_API_KEY) {
+    const primary = await classifyWithGemini(rawText);
+    if (primary.ok) {
+      return primary.match
+        ? { ...primary.match, reason: `${primary.match.reason} [provider:gemini]` }
+        : null;
+    }
+    console.warn('[Safeguard] Primary Gemini unavailable, falling back to OpenRouter');
+  }
+
+  if (OPENROUTER_API_KEY) {
+    const fallback = await classifyWithOpenRouter(rawText);
+    if (fallback.ok) {
+      return fallback.match
+        ? { ...fallback.match, reason: `${fallback.match.reason} [provider:openrouter]` }
+        : null;
+    }
+  }
+
+  return null;
 }
 
 const WARN_AT = Number(process.env.SAE_SAFETY_STRIKE_THRESHOLD_WARN || 1);
