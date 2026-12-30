@@ -92,7 +92,9 @@ router.post('/verify', async (req: Request, res: Response) => {
     }
 
     if (computeEscalation(currentStrikes) === 'suspended') {
-      return res.status(403).json({
+      console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
+    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
+    return res.status(403).json({
         allowed: false,
         code: 'account_suspended',
         reason: 'Account is temporarily suspended due to repeated safety violations.',
@@ -150,6 +152,8 @@ router.post('/verify', async (req: Request, res: Response) => {
       });
     }
 
+    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
+    console.warn("[Safeguard] env check",{hasUrl:Boolean(SUPABASE_URL),hasKey:Boolean(SUPABASE_SERVICE_ROLE_KEY),actorKey});
     return res.status(403).json({
       allowed: false,
       code: matched.code,
