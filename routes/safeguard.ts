@@ -6,7 +6,7 @@ const router = express.Router();
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODERATION_MODEL = (process.env.GEMINI_MODERATION_MODEL || 'gemini-2.5-flash-lite').trim();
+const GEMINI_MODERATION_MODEL = (process.env.GEMINI_MODERATION_MODEL || 'gemini-2.5-flash').trim();
 
 async function classifyIntentWithAI(
   rawText: string
@@ -58,7 +58,7 @@ ${rawText.slice(0, 2000)}`;
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      console.warn('[Safeguard] AI classifier HTTP warning:', res.status, errText.slice(0, 150));
+      console.warn('[Safeguard] AI classifier HTTP warning:', res.status, errText.slice(0, 800));
       return null;
     }
 
