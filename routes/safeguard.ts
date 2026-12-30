@@ -54,7 +54,7 @@ function resolveActorKey(req: Request): { actorKey: string; userId: string | nul
 
 async function supabaseRest(path: string, init: RequestInit) {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return null;
-  return fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     ...init,
     headers: {
       apikey: SUPABASE_SERVICE_ROLE_KEY,
@@ -63,6 +63,11 @@ async function supabaseRest(path: string, init: RequestInit) {
       ...(init.headers || {}),
     },
   });
+  if (!res.ok) {
+    const errBody = await res.clone().text().catch(() => '');
+    console.error('[Safeguard] Supabase REST error:', { path, status: res.status, errBody });
+  }
+  return res;
 }
 
 router.post('/verify', async (req: Request, res: Response) => {
