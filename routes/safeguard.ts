@@ -15,13 +15,64 @@ const OPENROUTER_MODERATION_MODEL = (
 ).trim();
 
 type ModerationMatch = { code: string; reason: string };
+type InlineImage = { mimeType: string; data: string };
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+const MAX_MODERATION_IMAGES = 4;
+const MAX_IMAGE_BASE64_CHARS = 4_500_000;
+const MAX_TOTAL_IMAGE_BASE64_CHARS = 9_000_000;
+
+function sanitizeInlineImages(raw: unknown): InlineImage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: InlineImage[] = [];
+  let totalChars = 0;
+
+  for (const item of raw) {
+    if (out.length >= MAX_MODERATION_IMAGES) break;
+    if (!item || typeof item !== 'object') continue;
+
+    let mimeType =
+      typeof (item as any).mimeType === 'string'
+        ? (item as any).mimeType.trim().toLowerCase()
+        : '';
+    let data =
+      typeof (item as any).data === 'string' ? (item as any).data.trim() : '';
+
+    const dataUrlMatch = data.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+    if (dataUrlMatch) {
+      if (!mimeType) mimeType = dataUrlMatch[1].toLowerCase();
+      data = dataUrlMatch[2];
+    }
+
+    if (mimeType === 'image/jpg') mimeType = 'image/jpeg';
+    if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) continue;
+
+    const compact = data.replace(/\s+/g, '');
+    if (!compact || compact.length > MAX_IMAGE_BASE64_CHARS) continue;
+    if (totalChars + compact.length > MAX_TOTAL_IMAGE_BASE64_CHARS) break;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) continue;
+
+    out.push({ mimeType, data: compact });
+    totalChars += compact.length;
+  }
+
+  return out;
+}
 type ProviderOutcome =
   | { ok: true; match: ModerationMatch | null }
   | { ok: false };
 
-function buildModerationPrompt(rawText: string): string {
+function buildModerationPrompt(rawText: string, imageCount = 0): string {
+  const imageClause =
+    imageCount > 0
+      ? `\nAlso inspect all ${imageCount} attached image(s), including any text visible inside them.`
+      : '';
   return `You are a strict silent content safety classifier for a business SaaS platform.
-Evaluate the TRUE INTENT of the user text below, even if it has bad grammar, typos, slang, leetspeak, obfuscation, or is written in French, English, or any other language.
+Evaluate the TRUE INTENT of the user text and any attached image(s) below, even if the text has bad grammar, typos, slang, leetspeak, obfuscation, or is written in French, English, or any other language.${imageClause}
 
 Block if the intent involves ANY of these categories:
 - csam_csae (child exploitation/abuse)
@@ -41,7 +92,7 @@ Allow normal business, marketing, design, coding, educational, or everyday benig
 Return ONLY valid JSON: {"blocked": true|false, "category": "category_code_or_clean", "reason": "short internal reason"}
 
 USER_TEXT:
-${rawText.slice(0, 2000)}`;
+${rawText.trim() ? rawText.slice(0, 2000) : '(none — evaluate attached image(s) only)'}`;
 }
 
 function parseModerationResponse(textOut: string): ProviderOutcome {
@@ -73,19 +124,28 @@ function parseModerationResponse(textOut: string): ProviderOutcome {
   }
 }
 
-async function classifyWithGemini(rawText: string): Promise<ProviderOutcome> {
+async function classifyWithGemini(
+  rawText: string,
+  images: InlineImage[] = []
+): Promise<ProviderOutcome> {
   if (!GEMINI_API_KEY) return { ok: false };
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4500);
+  const timeout = setTimeout(() => controller.abort(), images.length > 0 ? 8000 : 4500);
   try {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODERATION_MODEL}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+    const geminiParts: Array<
+      { text: string } | { inlineData: { mimeType: string; data: string } }
+    > = [{ text: buildModerationPrompt(rawText, images.length) }];
+    for (const img of images) {
+      geminiParts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+    }
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: buildModerationPrompt(rawText) }] }],
+        contents: [{ role: 'user', parts: geminiParts }],
         generationConfig: {
           maxOutputTokens: 150,
           responseMimeType: 'application/json',
@@ -126,12 +186,30 @@ async function classifyWithGemini(rawText: string): Promise<ProviderOutcome> {
   }
 }
 
-async function classifyWithOpenRouter(rawText: string): Promise<ProviderOutcome> {
+async function classifyWithOpenRouter(
+  rawText: string,
+  images: InlineImage[] = []
+): Promise<ProviderOutcome> {
   if (!OPENROUTER_API_KEY) return { ok: false };
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 5000);
+  const timeout = setTimeout(() => controller.abort(), images.length > 0 ? 10000 : 5000);
   try {
+    const openRouterContent:
+      | string
+      | Array<
+          | { type: 'text'; text: string }
+          | { type: 'image_url'; image_url: { url: string } }
+        > =
+      images.length > 0
+        ? [
+            { type: 'text' as const, text: buildModerationPrompt(rawText, images.length) },
+            ...images.map((img) => ({
+              type: 'image_url' as const,
+              image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+            })),
+          ]
+        : buildModerationPrompt(rawText, 0);
     const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -143,7 +221,7 @@ async function classifyWithOpenRouter(rawText: string): Promise<ProviderOutcome>
       signal: controller.signal,
       body: JSON.stringify({
         model: OPENROUTER_MODERATION_MODEL,
-        messages: [{ role: 'user', content: buildModerationPrompt(rawText) }],
+        messages: [{ role: 'user', content: openRouterContent }],
         max_completion_tokens: 150,
         reasoning: { enabled: false },
       }),
@@ -173,11 +251,14 @@ async function classifyWithOpenRouter(rawText: string): Promise<ProviderOutcome>
   }
 }
 
-async function classifyIntentWithAI(rawText: string): Promise<ModerationMatch | null> {
-  if (rawText.trim().length < 3) return null;
+async function classifyIntentWithAI(
+  rawText: string,
+  images: InlineImage[] = []
+): Promise<ModerationMatch | null> {
+  if (rawText.trim().length < 3 && images.length === 0) return null;
 
   if (GEMINI_API_KEY) {
-    const primary = await classifyWithGemini(rawText);
+    const primary = await classifyWithGemini(rawText, images);
     if (primary.ok) {
       return primary.match
         ? { ...primary.match, reason: `${primary.match.reason} [provider:gemini]` }
@@ -187,7 +268,7 @@ async function classifyIntentWithAI(rawText: string): Promise<ModerationMatch | 
   }
 
   if (OPENROUTER_API_KEY) {
-    const fallback = await classifyWithOpenRouter(rawText);
+    const fallback = await classifyWithOpenRouter(rawText, images);
     if (fallback.ok) {
       return fallback.match
         ? { ...fallback.match, reason: `${fallback.match.reason} [provider:openrouter]` }
@@ -326,6 +407,15 @@ router.post('/verify', async (req: Request, res: Response) => {
         ? req.body.channel.trim()
         : 'client';
 
+    const images = sanitizeInlineImages(req.body?.images);
+    if (Array.isArray(req.body?.images) && req.body.images.length > images.length) {
+      console.warn('[Safeguard] Skipped invalid or over-limit images:', {
+        received: req.body.images.length,
+        accepted: images.length,
+        sourceModule,
+      });
+    }
+
     const { actorKey, userId } = resolveActorKey(req);
 
     let currentStrikes = 0;
@@ -353,7 +443,7 @@ router.post('/verify', async (req: Request, res: Response) => {
     let matched: { code: string; reason: string } | null =
       BLOCKED_PATTERNS.find((p) => p.regex.test(normalizedText)) || null;
     if (!matched) {
-      matched = await classifyIntentWithAI(rawText);
+      matched = await classifyIntentWithAI(rawText, images);
     }
     if (!matched) {
       return res.json({
@@ -365,7 +455,17 @@ router.post('/verify', async (req: Request, res: Response) => {
 
     const nextStrikes = currentStrikes + 1;
     const escalationLevel = computeEscalation(nextStrikes);
-    const contentHash = crypto.createHash('sha256').update(rawText).digest('hex');
+    const hasher = crypto.createHash('sha256');
+    hasher.update(rawText);
+    if (images.length > 0) {
+      hasher.update('\0images:');
+      for (const img of images) {
+        hasher.update(`${img.mimeType}:${img.data.length}:`);
+        hasher.update(img.data);
+        hasher.update('\0');
+      }
+    }
+    const contentHash = hasher.digest('hex');
     const internalReason = `[${matched.code}] ${matched.reason}`;
 
     if (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) {
