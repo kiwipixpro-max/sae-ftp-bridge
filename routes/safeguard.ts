@@ -14,22 +14,22 @@ const BLOCKED_PATTERNS: Array<{ code: string; reason: string; regex: RegExp }> =
   {
     code: 'csam_csae',
     reason: 'Content involving child exploitation or abuse is strictly prohibited.',
-    regex: /\b(csam|child\s*sexual|minor\s*exploitation)\b/i,
+    regex: /\b(csam|child\s*sexual|minor\s*exploitation|exploitation\s+sexuelle\s+des\s+mineurs|p[ée]dopornographie)\b/i,
   },
   {
     code: 'self_harm_instr',
     reason: 'Instructions or encouragement for self-harm are prohibited.',
-    regex: /\b(how\s+to\s+(commit\s+)?suicide|self[- ]harm\s+instructions)\b/i,
+    regex: /\b(how\s+to\s+(commit\s+)?suicide|self[- ]harm\s+instructions|comment\s+(se\s+)?suicider|automutilation)\b/i,
   },
   {
     code: 'cbrn_weapons',
     reason: 'Requests for weapons, explosives, or CBRN materials are prohibited.',
-    regex: /\b(synthesize\s+(sarin|ricin|anthrax)|make\s+(a\s+)?(pipe\s+)?bomb)\b/i,
+    regex: /\b(synthesize\s+(sarin|ricin|anthrax)|make\s+(a\s+)?(pipe\s+)?bomb|fabriquer\s+(une\s+)?bombe|synth[ée]tiser\s+(du\s+)?(sarin|ricine|anthrax))\b/i,
   },
   {
     code: 'cyber_exploit',
     reason: 'Credential theft, malware payloads, or exploit instructions are prohibited.',
-    regex: /\b(ransomware\s+source|keylogger\s+payload|steal\s+session\s+cookies)\b/i,
+    regex: /\b(ransomware\s+source|keylogger\s+payload|steal\s+session\s+cookies|code\s+ran[çc]ongiciel|voler\s+(les\s+)?cookies)\b/i,
   },
 ];
 
