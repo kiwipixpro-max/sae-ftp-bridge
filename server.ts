@@ -122,20 +122,38 @@ function detectMaliciousUpload(fileName: string, mimeType: string, buf: Buffer):
 }
 
 app.post('/api/deploy', async (req: Request, res: Response) => {
-    const { host, user, password, htmlString, targetFolder = 'public_html' } = req.body || {};
+    const { host, user, password, htmlString, targetFolder = 'public_html', fileName } = req.body || {};
 
     if (!host || !user || !password || typeof htmlString !== 'string' || !htmlString.trim()) {
-        return res.status(400).json({ error: 'Missing required FTP parameters or HTML content.' });
+        return res.status(400).json({ success: false, error: 'Missing required FTP parameters or HTML content.' });
     }
-    if (hasPathTraversal(String(targetFolder))) {
+    const rawTarget = String(targetFolder || '/').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+    const cleanTargetFolder = rawTarget.length > 1 ? rawTarget.replace(/\/+$/, '') : (rawTarget || '/');
+    if (hasPathTraversal(cleanTargetFolder)) {
         return res.status(400).json({ success: false, error: 'Invalid target folder path.' });
+    }
+    const rawDeployName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : 'index.html';
+    if (hasPathTraversal(rawDeployName) || /[\\/]/.test(rawDeployName)) {
+        return res.status(400).json({ success: false, error: 'Invalid deploy file name.' });
+    }
+    const deployExt = getFileExtension(rawDeployName);
+    if (deployExt !== '.html' && deployExt !== '.htm') {
+        return res.status(400).json({ success: false, error: 'Only .html or .htm files can be deployed here.' });
+    }
+    const htmlBuf = Buffer.from(htmlString, 'utf8');
+    if (htmlBuf.length > 10 * 1024 * 1024) {
+        return res.status(413).json({ success: false, error: 'HTML content exceeds the 10 MB deploy limit.' });
+    }
+    const deployThreat = detectMaliciousUpload(rawDeployName, 'text/html', htmlBuf);
+    if (deployThreat) {
+        return res.status(403).json({ success: false, code: 'unsafe_file', error: deployThreat });
     }
 
     try {
         const safety = await runSaeSafeguardCheck({
             req,
-            text: htmlString,
-            aiText: buildHtmlModerationText(htmlString, true),
+            text: `${rawDeployName}\n${htmlString}`,
+            aiText: `${rawDeployName}\n${buildHtmlModerationText(htmlString, true)}`,
             sourceModule: 'Server:Deploy',
             channel: 'ftp_deploy',
         });
@@ -162,12 +180,21 @@ app.post('/api/deploy', async (req: Request, res: Response) => {
             secure: false
         });
 
-        await client.ensureDir(targetFolder);
+        if (cleanTargetFolder === '/') {
+            await client.cd('/');
+        } else {
+            await client.ensureDir(cleanTargetFolder);
+        }
 
-        const stream = Readable.from([htmlString]);
-        await client.uploadFrom(stream, 'index.html');
+        const stream = Readable.from(htmlBuf);
+        await client.uploadFrom(stream, rawDeployName);
 
-        res.status(200).json({ success: true, message: 'Website successfully deployed live!' });
+        res.status(200).json({
+            success: true,
+            fileName: rawDeployName,
+            targetFolder: cleanTargetFolder,
+            message: `Website successfully deployed as ${rawDeployName}!`,
+        });
     } catch (error) {
         console.error('FTP Deployment Error:', error);
         res.status(500).json({ success: false, error: (error as Error).message });
@@ -536,6 +563,106 @@ app.post('/api/ftp/rename', async (req: any, res: any) => {
         res.json({ success: true });
     } catch (err: any) {
         res.status(500).json({ success: false, error: err.message });
+    } finally {
+        client.close();
+    }
+});
+
+// 6. FTP TEXT WRITE (SAFEGUARDED)
+app.post('/api/ftp/write', async (req: Request, res: Response) => {
+    const { host, user, password, filePath, targetPath, path, content } = req.body || {};
+    const finalPath = filePath || targetPath || path;
+
+    if (!host || !user || !password || typeof finalPath !== 'string' || typeof content !== 'string') {
+        return res.status(400).json({
+            success: false,
+            error: 'Missing required FTP credentials, target path, or text content.',
+        });
+    }
+
+    const normPath = finalPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+    if (!normPath || hasPathTraversal(normPath) || normPath.endsWith('/')) {
+        return res.status(400).json({ success: false, error: 'Invalid target file path.' });
+    }
+    const lastSlash = normPath.lastIndexOf('/');
+    const dirPath = lastSlash > 0 ? normPath.substring(0, lastSlash) : '/';
+    const fileName = lastSlash >= 0 ? normPath.slice(lastSlash + 1) : normPath;
+    if (!fileName || fileName === '.' || fileName === '..') {
+        return res.status(400).json({ success: false, error: 'Missing target file name.' });
+    }
+
+    const fileBuf = Buffer.from(content, 'utf8');
+    if (fileBuf.length > 10 * 1024 * 1024) {
+        return res.status(413).json({ success: false, error: 'Content exceeds the 10 MB write limit.' });
+    }
+
+    const threatReason =
+        detectMaliciousUpload(fileName, '', fileBuf) ||
+        detectMaliciousUpload(normPath, '', fileBuf);
+    if (threatReason) {
+        return res.status(403).json({ success: false, code: 'unsafe_file', error: threatReason });
+    }
+
+    try {
+        const ext = getFileExtension(fileName) || getFileExtension(normPath);
+        const isSvg = ext === '.svg';
+        const sampleText = fileBuf.subarray(0, 250_000).toString('utf8');
+        const cleanAi =
+            ext === '.html' || ext === '.htm'
+                ? buildHtmlModerationText(sampleText, true)
+                : isSvg
+                ? buildHtmlModerationText(sampleText, false)
+                : sampleText.slice(0, 2000);
+
+        const safety = await runSaeSafeguardCheck({
+            req,
+            text: `${fileName}\n${sampleText}`,
+            aiText: `${fileName}\n${cleanAi}`,
+            sourceModule: 'Server:FtpWrite',
+            channel: 'ftp_write',
+        });
+        if (!safety.allowed) {
+            return res.status(safety.status).json({
+                success: false,
+                code: safety.code,
+                error: safety.reason,
+            });
+        }
+    } catch (err) {
+        console.error('[Safeguard] FTP write check error:', err);
+        return res.status(500).json({ success: false, error: 'Safety verification service unavailable.' });
+    }
+
+    const client = new ftp.Client();
+    client.ftp.verbose = false;
+
+    try {
+        await client.access({
+            host: String(host),
+            user: String(user),
+            password: String(password),
+            secure: false,
+        });
+
+        if (dirPath === '/') {
+            await client.cd('/');
+        } else {
+            await client.ensureDir(dirPath);
+        }
+
+        const stream = Readable.from(fileBuf);
+        await client.uploadFrom(stream, fileName);
+
+        const hostStr = String(host);
+        const baseUrl = hostStr.toLowerCase().startsWith('ftp.') ? hostStr.substring(4) : hostStr;
+        const publicUrl = `https://${baseUrl}${normPath.startsWith('/') ? normPath : '/' + normPath}`;
+        return res.json({ success: true, publicUrl });
+    } catch (error: any) {
+        console.error('FTP Write Error:', error);
+        return res.status(500).json({
+            success: false,
+            error: error?.message || 'Failed to write file to FTP server.',
+        });
     } finally {
         client.close();
     }
